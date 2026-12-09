@@ -232,11 +232,23 @@ impl Origin {
         if authority.as_str().contains('@') {
             return Err(invalid_data("ACME URL must not contain userinfo"));
         }
-        let host = authority.host().to_ascii_lowercase();
-        if host.is_empty() {
+        let raw_host = authority.host();
+        if raw_host.is_empty() {
             return Err(invalid_data("ACME URL must have a host"));
         }
-        let port = uri.port_u16().unwrap_or(default_port);
+        let port = match authority
+            .as_str()
+            .strip_prefix(raw_host)
+            .ok_or_else(|| invalid_data("ACME URL has an invalid authority"))?
+        {
+            "" => default_port,
+            rest => rest
+                .strip_prefix(':')
+                .filter(|port| !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|port| port.parse::<u16>().ok())
+                .ok_or_else(|| invalid_data("ACME URL has an invalid port"))?,
+        };
+        let host = raw_host.to_ascii_lowercase();
         Ok(Self { scheme, host, port })
     }
 }
@@ -1211,16 +1223,26 @@ mod tests {
     }
 
     #[test]
-    fn origin_validation_rejects_bad_schemes_and_userinfo() {
+    fn origin_validation_rejects_bad_schemes_userinfo_and_ports() {
         assert_eq!(
             Origin::parse("https://CA.EXAMPLE:443/dir").unwrap(),
             Origin::parse("https://ca.example/other").unwrap()
+        );
+        assert_eq!(
+            Origin::parse("https://[::1]:443/dir").unwrap(),
+            Origin::parse("https://[::1]/other").unwrap()
         );
         for url in [
             "/relative/path",
             "ftp://ca.example/dir",
             "https://user@ca.example/dir",
             "https://user:pass@ca.example/dir",
+            "https://ca.example:99999/dir",
+            "https://ca.example:abc/dir",
+            "https://ca.example:/dir",
+            "https://ca.example:+443/dir",
+            "https://[::1]:99999/dir",
+            "https://[::1]junk/dir",
         ] {
             assert!(Origin::parse(url).is_err(), "expected error for {url}");
         }

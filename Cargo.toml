@@ -17,7 +17,7 @@ default-transport = ["hyper", "dep:tokio-aws-lc"]
 hyper = ["dep:http-body", "dep:hyper-util"]
 
 [dependencies]
-base64-simd = "0"
+base64-simd = "0.8"
 bytes = "1"
 certutils = { version = "0.4", features = ["jose4rs"] }
 http = "1"
@@ -28,7 +28,7 @@ jose4rs = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["time"] }
-tokio-aws-lc = { version = "0", features = ["hyper-client"], optional = true }
+tokio-aws-lc = { version = "0.5", features = ["hyper-client"], optional = true }
 
 [dev-dependencies]
 hyper = { version = "1", features = ["http1", "server"] }

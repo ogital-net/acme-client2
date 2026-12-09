@@ -39,6 +39,10 @@ jobs:
           key: test
       - name: Test (debug, including doctests)
         run: cargo test --locked
+      - name: Test (no default features)
+        run: cargo test --locked --no-default-features
+      - name: Test (hyper feature only)
+        run: cargo test --locked --no-default-features --features hyper
       - name: Test (release, including doctests)
         run: cargo test --locked --release
 
@@ -57,8 +61,13 @@ jobs:
           key: quality
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo clippy --locked --lib --no-default-features -- -W clippy::pedantic -D warnings
+      - run: cargo clippy --locked --lib --no-default-features --features hyper -- -W clippy::pedantic -D warnings
       - run: cargo clippy --locked --lib -- -W clippy::pedantic -D warnings
       - run: cargo doc --locked --no-deps --lib
+        env:
+          RUSTDOCFLAGS: -D warnings
+      - run: cargo doc --locked --no-deps --lib --no-default-features
         env:
           RUSTDOCFLAGS: -D warnings
 
