@@ -10,8 +10,10 @@ use std::{fmt, future::Future, time::SystemTime};
 use certutils::PrivateKey;
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "default-transport")]
+pub use client::DefaultTransport;
 pub use client::{AcmeClient, AcmeClientBuilder};
-pub use transport::{HttpResponseBody, HttpTransport, HttpTransportFuture};
+pub use transport::{HttpResponseBody, HttpTransport};
 
 /// An error from the ACME server, transport, cryptography, or challenge handler.
 ///

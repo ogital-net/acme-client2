@@ -1,3 +1,5 @@
+#[cfg(not(feature = "default-transport"))]
+use std::convert::Infallible as DefaultTransport;
 use std::{
     fmt,
     net::IpAddr,
@@ -31,6 +33,10 @@ use crate::{
     Challenge as PresentedChallenge, ChallengeHandler, ChallengeType, Error, Http01Challenge,
     HttpTransport, IssuedCertificate,
 };
+
+/// The built-in Hyper client with TLS backed by AWS-LC.
+#[cfg(feature = "default-transport")]
+pub type DefaultTransport = Client<HttpsConnector, Full<Bytes>>;
 
 #[derive(Clone, Debug)]
 struct ClientOptions {
@@ -121,16 +127,15 @@ impl AcmeClientBuilder {
             http.enforce_http(false);
             http.set_connect_timeout(Some(options.request_timeout));
             let connector = HttpsConnector::with_http_connector(http, tls);
-            let client = Client::builder(TokioExecutor::new()).build::<_, Full<Bytes>>(connector);
-            Ok(Arc::new(client))
+            Ok(Client::builder(TokioExecutor::new()).build(connector))
         })
         .await
     }
 
     /// Fetch the ACME directory using an existing HTTP transport.
     ///
-    /// The transport owns TLS configuration and connection pooling. It can be
-    /// shared through `Arc` or by cloning a client that shares its pool.
+    /// The transport owns TLS configuration and connection pooling. It is
+    /// stored directly and cloned when the ACME client is cloned.
     ///
     /// # Errors
     ///
@@ -142,17 +147,17 @@ impl AcmeClientBuilder {
     ///
     /// May panic when polled outside a Tokio runtime with time enabled. The
     /// transport may require additional runtime features.
-    pub async fn build_with_transport(
+    pub async fn build_with_transport<T: HttpTransport>(
         self,
-        transport: impl HttpTransport + 'static,
-    ) -> Result<AcmeClient, Error> {
-        self.build_inner(|_| Ok(Arc::new(transport))).await
+        transport: T,
+    ) -> Result<AcmeClient<T>, Error> {
+        self.build_inner(|_| Ok(transport)).await
     }
 
-    async fn build_inner(
+    async fn build_inner<T: HttpTransport>(
         self,
-        make_transport: impl FnOnce(&ClientOptions) -> Result<Arc<dyn HttpTransport>, Error>,
-    ) -> Result<AcmeClient, Error> {
+        make_transport: impl FnOnce(&ClientOptions) -> Result<T, Error>,
+    ) -> Result<AcmeClient<T>, Error> {
         let Self {
             directory_url,
             options,
@@ -165,7 +170,7 @@ impl AcmeClientBuilder {
             .transpose()?;
         let transport = make_transport(&options)?;
         let directory: Directory = request(
-            transport.as_ref(),
+            &transport,
             &options,
             Method::GET,
             &directory_url,
@@ -230,9 +235,13 @@ fn check_origin(origin: Option<&Origin>, url: &str) -> Result<(), Error> {
 }
 
 /// An ACME directory and a reusable HTTP transport.
+///
+/// With `default-transport` enabled, `AcmeClient` without a type argument uses
+/// the built-in Hyper client. Otherwise, supply a transport with
+/// [`AcmeClientBuilder::build_with_transport`].
 #[derive(Clone)]
-pub struct AcmeClient {
-    transport: Arc<dyn HttpTransport>,
+pub struct AcmeClient<T = DefaultTransport> {
+    transport: T,
     directory_url: String,
     origin: Option<Origin>,
     directory: Directory,
@@ -240,7 +249,7 @@ pub struct AcmeClient {
     nonce: Arc<Mutex<Option<String>>>,
 }
 
-impl fmt::Debug for AcmeClient {
+impl<T> fmt::Debug for AcmeClient<T> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("AcmeClient")
@@ -348,7 +357,7 @@ struct AccountResource {
     status: String,
 }
 
-impl AcmeClient {
+impl AcmeClient<DefaultTransport> {
     /// Fetch an ACME directory using secure default transport settings.
     ///
     /// Use [`Self::builder`] to change timeouts or polling. See the
@@ -380,7 +389,9 @@ impl AcmeClient {
             },
         }
     }
+}
 
+impl<T: HttpTransport> AcmeClient<T> {
     /// The CA's terms URL, when advertised by the directory.
     #[must_use]
     pub fn terms_of_service_url(&self) -> Option<&str> {
@@ -754,7 +765,7 @@ impl AcmeClient {
                 nonce
             } else {
                 let response = request(
-                    self.transport.as_ref(),
+                    &self.transport,
                     &self.options,
                     Method::HEAD,
                     &self.directory.new_nonce,
@@ -771,7 +782,7 @@ impl AcmeClient {
             };
             let body = signed_request(key, account_url, &nonce, url, payload)?;
             let response = request(
-                self.transport.as_ref(),
+                &self.transport,
                 &self.options,
                 Method::POST,
                 url,
@@ -817,7 +828,7 @@ fn authorization_error(authorization: &Authorization) -> Error {
 }
 
 async fn request(
-    transport: &dyn HttpTransport,
+    transport: &impl HttpTransport,
     options: &ClientOptions,
     method: Method,
     url: &str,
@@ -885,19 +896,20 @@ mod tests {
     use serde_json::Value;
 
     use super::*;
-    use crate::HttpTransportFuture;
+    use crate::HttpResponseBody;
 
+    #[derive(Clone)]
     struct DirectoryTransport(Bytes);
 
     impl HttpTransport for DirectoryTransport {
-        fn send(&self, request: Request<Bytes>) -> HttpTransportFuture<'_> {
+        async fn send(&self, request: Request<Bytes>) -> Result<Response<HttpResponseBody>, Error> {
             assert_eq!(request.method(), Method::GET);
             assert_eq!(request.uri(), "https://ca.example/directory");
             assert!(request.body().is_empty());
             let body = Full::new(self.0.clone())
                 .map_err(Error::from)
                 .boxed_unsync();
-            Box::pin(async { Ok(Response::new(body)) })
+            Ok(Response::new(body))
         }
     }
 

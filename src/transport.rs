@@ -1,4 +1,4 @@
-use std::{future::Future, pin::Pin, sync::Arc};
+use std::{future::Future, sync::Arc};
 
 use bytes::Bytes;
 use http::{Request, Response};
@@ -10,10 +10,6 @@ use crate::Error;
 /// after mapping the body's error into [`Error`].
 pub type HttpResponseBody = UnsyncBoxBody<Bytes, Error>;
 
-/// The future returned by an [`HttpTransport`].
-pub type HttpTransportFuture<'a> =
-    Pin<Box<dyn Future<Output = Result<Response<HttpResponseBody>, Error>> + Send + 'a>>;
-
 /// Sends HTTP requests on behalf of the ACME client.
 ///
 /// Send each request as supplied and return the original response, including
@@ -22,16 +18,22 @@ pub type HttpTransportFuture<'a> =
 /// Return a streaming body so the ACME client can enforce its byte limit and
 /// timeout without first buffering the response in the transport.
 ///
+/// Cloning should be cheap and should share the underlying connection pool
+/// where applicable, rather than opening new connections or creating a new pool.
+///
 /// With the `hyper` feature, `hyper_util::client::legacy::Client` implements
 /// this trait when its request body can be constructed from [`Bytes`].
-pub trait HttpTransport: Send + Sync {
+pub trait HttpTransport: Clone + Send + Sync {
     /// Send one request and return its response headers and streaming body.
-    fn send(&self, request: Request<Bytes>) -> HttpTransportFuture<'_>;
+    fn send(
+        &self,
+        request: Request<Bytes>,
+    ) -> impl Future<Output = Result<Response<HttpResponseBody>, Error>> + Send;
 }
 
-impl<T: HttpTransport + ?Sized> HttpTransport for Arc<T> {
-    fn send(&self, request: Request<Bytes>) -> HttpTransportFuture<'_> {
-        (**self).send(request)
+impl<T: HttpTransport> HttpTransport for Arc<T> {
+    async fn send(&self, request: Request<Bytes>) -> Result<Response<HttpResponseBody>, Error> {
+        (**self).send(request).await
     }
 }
 
@@ -43,13 +45,10 @@ where
     B::Data: Send,
     B::Error: Into<Error>,
 {
-    fn send(&self, request: Request<Bytes>) -> HttpTransportFuture<'_> {
+    async fn send(&self, request: Request<Bytes>) -> Result<Response<HttpResponseBody>, Error> {
         use http_body_util::BodyExt as _;
 
-        let response = self.request(request.map(B::from));
-        Box::pin(async move {
-            let response = response.await?;
-            Ok(response.map(|body| body.map_err(Error::from).boxed_unsync()))
-        })
+        let response = self.request(request.map(B::from)).await?;
+        Ok(response.map(|body| body.map_err(Error::from).boxed_unsync()))
     }
 }

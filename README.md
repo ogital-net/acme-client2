@@ -36,21 +36,31 @@ Hyper adapter:
 acme-client2 = { version = "0.1", default-features = false, features = ["hyper"] }
 ```
 
-Pass a clone to `build_with_transport()`. Cloning a Hyper legacy client shares
-its connection pool. You can also pass a clone of an `Arc` containing a client.
+Pass a clone to `build_with_transport()`. The returned `AcmeClient<T>` stores
+the transport directly and clones it when the ACME client is cloned. Cloning
+a Hyper legacy client shares its connection pool without an extra `Arc`.
 The adapter supports request bodies that implement `From<bytes::Bytes>`, such
 as `http_body_util::Full<bytes::Bytes>`.
 
-```rust,ignore
-let acme = AcmeClient::builder(directory_url)
-    .build_with_transport(shared_client.clone())
-    .await?;
+```rust,no_run
+use acme_client2::{AcmeClient, Error, HttpTransport};
+
+async fn connect<T: HttpTransport>(
+    directory_url: &str,
+    shared_client: &T,
+) -> Result<AcmeClient<T>, Error> {
+    AcmeClient::builder(directory_url)
+        .build_with_transport(shared_client.clone())
+        .await
+}
 ```
 
 For a different backend, use `default-features = false` and implement
-`HttpTransport` on a wrapper around your client. It takes an
-`http::Request<bytes::Bytes>` and returns an `http::Response` with a streaming
-body. For Reqwest, configure `reqwest::redirect::Policy::none()`, return
+`HttpTransport` on a wrapper around your client. Make it cheap to clone by
+sharing the underlying pool, not creating a new one. You can implement `send`
+as an `async fn` taking an `http::Request<bytes::Bytes>` and returning an
+`http::Response` with a streaming body. For Reqwest, configure
+`reqwest::redirect::Policy::none()`, return
 non-success responses without calling `error_for_status()`, and stream the
 response body rather than buffering it. Reqwest is not a dependency of this
 crate. The custom transport controls TLS and pooling; the ACME client still
@@ -67,11 +77,11 @@ URL through `terms_of_service_url()`.
 
 ```rust,no_run
 use acme_client2::{
-    AccountCredentials, AccountKey, AccountOptions, AcmeClient, Error,
+    AccountCredentials, AccountKey, AccountOptions, AcmeClient, Error, HttpTransport,
 };
 
 async fn register(
-    client: &AcmeClient,
+    client: &AcmeClient<impl HttpTransport>,
     saved_key_pem: &str,
 ) -> Result<AccountCredentials, Error> {
     let key = AccountKey::from_pkcs8_pem(saved_key_pem)?;

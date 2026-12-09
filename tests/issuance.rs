@@ -7,7 +7,7 @@ use std::{
 
 use acme_client2::{
     Account, AccountKey, AccountOptions, AcmeClient, AcmeClientBuilder, AcmeProblem, Challenge,
-    ChallengeHandler, ChallengeType, Error, Http01Challenge, Http01Handler,
+    ChallengeHandler, ChallengeType, Error, Http01Challenge, Http01Handler, HttpTransport,
 };
 use base64_simd::URL_SAFE_NO_PAD;
 use bytes::Bytes;
@@ -576,18 +576,18 @@ async fn issues_certificate_using_a_shared_hyper_client() {
     let mut connector = HttpConnector::new();
     connector.enforce_http(false);
     let connector = HttpsConnector::with_http_connector(connector, tls);
-    let shared_client =
-        Arc::new(Client::builder(TokioExecutor::new()).build::<_, Full<Bytes>>(connector));
+    let shared_client = Client::builder(TokioExecutor::new()).build::<_, Full<Bytes>>(connector);
 
     let client = AcmeClient::builder(url)
         .request_timeout(Duration::from_secs(2))
         .issuance_timeout(Duration::from_secs(2))
         .poll_interval(Duration::from_millis(1))
-        .build_with_transport(Arc::clone(&shared_client))
+        .build_with_transport(shared_client.clone())
         .await
         .unwrap();
     let account = register(&client).await.unwrap();
-    client
+    let cloned_client = client.clone();
+    cloned_client
         .issue_certificate(&account, DOMAIN, &ca.handler(Behavior::Normal))
         .await
         .unwrap();
@@ -663,7 +663,7 @@ async fn unsupported_challenges_fail_before_publication_or_acknowledgement() {
     }
 }
 
-async fn register(client: &AcmeClient) -> Result<Account, Error> {
+async fn register(client: &AcmeClient<impl HttpTransport>) -> Result<Account, Error> {
     let key = AccountKey::generate()?;
     let saved_key = key.to_pkcs8_pem()?;
     client
