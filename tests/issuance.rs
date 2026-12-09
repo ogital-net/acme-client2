@@ -8,12 +8,13 @@ use std::{
 use acme_client2::{
     Account, AccountKey, AccountOptions, AcmeClient, AcmeClientBuilder, AcmeProblem, Challenge,
     ChallengeHandler, ChallengeType, Error, Http01Challenge, Http01Handler, HttpTransport,
+    KeyAlgorithm,
 };
 use base64_simd::URL_SAFE_NO_PAD;
 use bytes::Bytes;
 use certutils::{
     Certificate, CertificateProfile, CertificateSigningRequest, DistinguishedName, DnsName,
-    PrivateKey, SubjectAltName, Validity,
+    PrivateKey, SignatureAlgorithm, SubjectAltName, Validity,
 };
 use http_body_util::{BodyExt as _, Full};
 use hyper::{Method, Request, Response, body::Incoming, server::conn::http1, service::service_fn};
@@ -64,6 +65,7 @@ struct State {
     challenge_types: Vec<&'static str>,
     issuer_key: PrivateKey,
     issuer: Certificate,
+    account_alg: Option<&'static str>,
     account_jwk: Option<JsonWebKey>,
     nonces: HashSet<String>,
     nonce_count: usize,
@@ -153,7 +155,6 @@ impl State {
         );
         let envelope: Value = serde_json::from_slice(request.body()).unwrap();
         let protected: Value = serde_json::from_slice(&decode(&envelope, "protected")).unwrap();
-        assert_eq!(protected["alg"], "ES256");
         assert!(
             [&self.base, &self.alternate_base()]
                 .iter()
@@ -163,10 +164,18 @@ impl State {
         if path == "/account" {
             assert!(protected.get("kid").is_none());
             assert!(protected["jwk"].get("d").is_none());
+            let expected_alg = match protected["jwk"]["crv"].as_str() {
+                Some("P-256") => "ES256",
+                Some("P-384") => "ES384",
+                other => panic!("unexpected JWK curve: {other:?}"),
+            };
+            assert_eq!(protected["alg"], expected_alg);
+            self.account_alg = Some(expected_alg);
             self.account_jwk = Some(
                 JsonWebKey::from_json(serde_json::to_vec(&protected["jwk"]).unwrap()).unwrap(),
             );
         } else {
+            assert_eq!(protected["alg"], self.account_alg.unwrap());
             assert_eq!(protected["kid"], format!("{}/account/1", self.base));
             assert!(protected.get("jwk").is_none());
         }
@@ -512,6 +521,7 @@ impl TestCa {
             issuer_key,
             issuer,
             account_jwk: None,
+            account_alg: None,
             nonces: HashSet::new(),
             nonce_count: 0,
             response_nonces: 0,
@@ -1125,11 +1135,70 @@ async fn normalizes_mixed_case_domain_and_skips_invalid_challenges() {
     assert!(state.publication.is_none());
 }
 
+#[tokio::test]
+async fn supports_p384_account_and_certificate_keys_independently() {
+    for (account_alg, cert_alg, expected_jws_alg, expected_cert_sig) in [
+        (
+            KeyAlgorithm::EcdsaP384,
+            KeyAlgorithm::EcdsaP384,
+            "ES384",
+            SignatureAlgorithm::EcdsaP384Sha384,
+        ),
+        (
+            KeyAlgorithm::EcdsaP256,
+            KeyAlgorithm::EcdsaP384,
+            "ES256",
+            SignatureAlgorithm::EcdsaP384Sha384,
+        ),
+        (
+            KeyAlgorithm::EcdsaP384,
+            KeyAlgorithm::EcdsaP256,
+            "ES384",
+            SignatureAlgorithm::EcdsaP256Sha256,
+        ),
+    ] {
+        let ca = TestCa::start(Scenario::Success).await;
+        let client = ca
+            .builder()
+            .certificate_key_algorithm(cert_alg)
+            .build()
+            .await
+            .unwrap();
+        let key = AccountKey::generate_with(account_alg).unwrap();
+        assert_eq!(key.algorithm(), account_alg);
+        let account = client
+            .create_account(
+                key,
+                AccountOptions::new()
+                    .contact("mailto:admin@test.example")
+                    .agree_to_terms_of_service(),
+            )
+            .await
+            .unwrap();
+        let restored = client
+            .restore_account(account.credentials().unwrap())
+            .unwrap();
+        let issued = client
+            .issue_certificate(&restored, DOMAIN, &ca.handler(Behavior::Normal))
+            .await
+            .unwrap();
+        let cert_key = PrivateKey::from_pkcs8_pem(&issued.private_key_pem).unwrap();
+        assert_eq!(cert_key.algorithm(), expected_cert_sig);
+        let chain = Certificate::from_pem_chain(&issued.certificate_pem).unwrap();
+        assert_eq!(
+            chain[0].public_key().unwrap(),
+            cert_key.public_key().unwrap()
+        );
+        assert_eq!(ca.state.lock().unwrap().account_alg, Some(expected_jws_alg));
+    }
+}
+
 #[test]
 fn public_types_implement_debug_send_and_sync() {
     fn assert_traits<PublicType: std::fmt::Debug + Send + Sync>() {}
     assert_traits::<AcmeClient>();
     assert_traits::<AccountKey>();
+    assert_traits::<KeyAlgorithm>();
     assert_traits::<Account>();
     assert_traits::<acme_client2::AccountCredentials>();
     assert_traits::<AcmeClientBuilder>();

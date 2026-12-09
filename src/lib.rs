@@ -22,17 +22,52 @@ pub use transport::{HttpResponseBody, HttpTransport};
 /// example](crate#limits-and-errors).
 pub type Error = Box<dyn std::error::Error + Send + Sync + 'static>;
 
-/// A P-256 account signing key. Persist it before registering the account so a
-/// failed or interrupted registration can be retried with the same identity.
+/// A cryptographic key algorithm supported for account and certificate keys.
+///
+/// Defaults to [`Self::EcdsaP256`] for broad ACME and TLS interoperability.
+/// Use [`Self::EcdsaP384`] with [`AccountKey::generate_with`] or
+/// [`AcmeClientBuilder::certificate_key_algorithm`] when P-384 keys are desired.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+#[non_exhaustive]
+pub enum KeyAlgorithm {
+    /// ECDSA over NIST P-256 (`ES256` for ACME JWS).
+    #[default]
+    EcdsaP256,
+    /// ECDSA over NIST P-384 (`ES384` for ACME JWS).
+    EcdsaP384,
+}
+
+impl KeyAlgorithm {
+    pub(crate) fn generate(self) -> Result<PrivateKey, Error> {
+        let key = match self {
+            Self::EcdsaP256 => PrivateKey::generate_p256()?,
+            Self::EcdsaP384 => PrivateKey::generate_p384()?,
+        };
+        Ok(key)
+    }
+
+    pub(crate) fn from_signature_algorithm(algorithm: SignatureAlgorithm) -> Option<Self> {
+        match algorithm {
+            SignatureAlgorithm::EcdsaP256Sha256 => Some(Self::EcdsaP256),
+            SignatureAlgorithm::EcdsaP384Sha384 => Some(Self::EcdsaP384),
+            _ => None,
+        }
+    }
+}
+
+/// An ECDSA account signing key (P-256 or P-384). Persist it before
+/// registering the account so a failed or interrupted registration can be
+/// retried with the same identity.
 ///
 /// Debug output redacts the key; PEM export must be treated as a secret.
 ///
 /// # Examples
 ///
 /// ```
-/// use acme_client2::{AccountKey, Error};
+/// use acme_client2::{AccountKey, Error, KeyAlgorithm};
 ///
 /// let key = AccountKey::generate()?;
+/// assert_eq!(key.algorithm(), KeyAlgorithm::EcdsaP256);
 /// let pem = key.to_pkcs8_pem()?;
 /// let restored = AccountKey::from_pkcs8_pem(&pem)?;
 /// assert_eq!(restored.to_pkcs8_pem()?, pem);
@@ -40,35 +75,56 @@ pub type Error = Box<dyn std::error::Error + Send + Sync + 'static>;
 /// ```
 pub struct AccountKey {
     pub(crate) inner: PrivateKey,
+    algorithm: KeyAlgorithm,
 }
 
 impl AccountKey {
-    /// Generate a new account signing key.
+    /// Generate a new account signing key using the default algorithm
+    /// ([`KeyAlgorithm::EcdsaP256`]).
+    ///
+    /// Use [`Self::generate_with`] to select a different algorithm such as
+    /// [`KeyAlgorithm::EcdsaP384`].
     ///
     /// # Errors
     ///
     /// Returns an error if cryptographic key generation fails.
     pub fn generate() -> Result<Self, Error> {
+        Self::generate_with(KeyAlgorithm::default())
+    }
+
+    /// Generate a new account signing key with the specified algorithm.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if cryptographic key generation fails.
+    pub fn generate_with(algorithm: KeyAlgorithm) -> Result<Self, Error> {
         Ok(Self {
-            inner: PrivateKey::generate_p256()?,
+            inner: algorithm.generate()?,
+            algorithm,
         })
     }
 
-    /// Restore a P-256 account signing key from PKCS#8 PEM.
+    /// The algorithm used by this account signing key.
+    #[must_use]
+    pub fn algorithm(&self) -> KeyAlgorithm {
+        self.algorithm
+    }
+
+    /// Restore a P-256 or P-384 account signing key from PKCS#8 PEM.
     ///
     /// # Errors
     ///
     /// Returns an error if the PEM cannot be decoded or the key is unsupported.
     pub fn from_pkcs8_pem(pem: &str) -> Result<Self, Error> {
         let inner = PrivateKey::from_pkcs8_pem(pem)?;
-        if inner.algorithm() != SignatureAlgorithm::EcdsaP256Sha256 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "ACME account keys must use ECDSA P-256",
-            )
-            .into());
-        }
-        Ok(Self { inner })
+        let algorithm =
+            KeyAlgorithm::from_signature_algorithm(inner.algorithm()).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "ACME account keys must use ECDSA P-256 or P-384",
+                )
+            })?;
+        Ok(Self { inner, algorithm })
     }
 
     /// Export the private key. Store this securely; it controls the CA account.
@@ -85,8 +141,9 @@ impl fmt::Debug for AccountKey {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("AccountKey")
+            .field("algorithm", &self.algorithm)
             .field("private_key", &"[redacted]")
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 

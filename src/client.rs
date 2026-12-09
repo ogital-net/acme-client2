@@ -9,7 +9,9 @@ use std::{
 
 use base64_simd::URL_SAFE_NO_PAD;
 use bytes::{Bytes, BytesMut};
-use certutils::{Certificate, CertificateSigningRequest, DnsName, PrivateKey, SubjectAltName};
+use certutils::{
+    Certificate, CertificateSigningRequest, DnsName, PrivateKey, SignatureAlgorithm, SubjectAltName,
+};
 use http::{HeaderMap, Method, Request, StatusCode, Uri, header};
 use http_body_util::BodyExt as _;
 #[cfg(feature = "default-transport")]
@@ -31,7 +33,7 @@ use tokio_aws_lc::{ClientConfig, TlsConnector, hyper::HttpsConnector};
 use crate::{
     Account, AccountCredentials, AccountKey, AccountOptions, AcmeProblem,
     Challenge as PresentedChallenge, ChallengeHandler, ChallengeType, Error, Http01Challenge,
-    HttpResponseBody, HttpTransport, IssuedCertificate,
+    HttpResponseBody, HttpTransport, IssuedCertificate, KeyAlgorithm,
 };
 
 /// The built-in Hyper client with TLS backed by AWS-LC.
@@ -43,15 +45,17 @@ struct ClientOptions {
     #[cfg(feature = "default-transport")]
     accept_invalid_certs: bool,
     allow_cross_origin_urls: bool,
+    certificate_key_algorithm: KeyAlgorithm,
     request_timeout: Duration,
     issuance_timeout: Duration,
     poll_interval: Duration,
 }
 
-/// Configures transport and polling limits, then fetches the ACME directory.
+/// Configures transport, key, and polling limits, then fetches the ACME directory.
 ///
 /// Created by [`AcmeClient::builder`]. Defaults: 30 second requests, 10 minute
-/// issuance, 2 second minimum poll interval, and TLS verification enabled.
+/// issuance, 2 second minimum poll interval, [`KeyAlgorithm::EcdsaP256`]
+/// certificate keys, and TLS verification enabled.
 #[derive(Clone, Debug)]
 #[must_use]
 pub struct AcmeClientBuilder {
@@ -78,6 +82,13 @@ impl AcmeClientBuilder {
     /// `Retry-After` from the CA takes precedence. Zero is permitted.
     pub fn poll_interval(mut self, interval: Duration) -> Self {
         self.options.poll_interval = interval;
+        self
+    }
+
+    /// Algorithm used to generate per-order certificate keys.
+    /// Defaults to [`KeyAlgorithm::EcdsaP256`].
+    pub fn certificate_key_algorithm(mut self, algorithm: KeyAlgorithm) -> Self {
+        self.options.certificate_key_algorithm = algorithm;
         self
     }
 
@@ -395,6 +406,7 @@ impl AcmeClient<DefaultTransport> {
                 #[cfg(feature = "default-transport")]
                 accept_invalid_certs: false,
                 allow_cross_origin_urls: false,
+                certificate_key_algorithm: KeyAlgorithm::default(),
                 request_timeout: Duration::from_secs(30),
                 issuance_timeout: Duration::from_secs(10 * 60),
                 poll_interval: Duration::from_secs(2),
@@ -607,7 +619,7 @@ impl<T: HttpTransport> AcmeClient<T> {
             .finalize
             .as_deref()
             .ok_or_else(|| invalid_data("ACME order has no finalize URL"))?;
-        let certificate_key = PrivateKey::generate_p256()?;
+        let certificate_key = self.options.certificate_key_algorithm.generate()?;
         let csr = CertificateSigningRequest::builder()
             .dns_name(dns_name.clone())
             .build(&certificate_key)?;
@@ -1078,9 +1090,18 @@ fn signed_request(
     url: &str,
     payload: &[u8],
 ) -> Result<String, Error> {
+    let algorithm = match key.algorithm() {
+        SignatureAlgorithm::EcdsaP256Sha256 => AlgorithmIdentifier::EcdsaUsingP256CurveAndSha256,
+        SignatureAlgorithm::EcdsaP384Sha384 => AlgorithmIdentifier::EcdsaUsingP384CurveAndSha384,
+        _ => {
+            return Err(invalid_data(
+                "ACME account keys must use ECDSA P-256 or P-384",
+            ));
+        }
+    };
     let jwk = key.to_jose_jwk()?;
     let mut jws = JsonWebSignature::new();
-    jws.set_algorithm(AlgorithmIdentifier::EcdsaUsingP256CurveAndSha256);
+    jws.set_algorithm(algorithm);
     jws.set_header_name("nonce", nonce);
     jws.set_header_name("url", url);
     match account_url {
@@ -1253,17 +1274,50 @@ mod tests {
     }
 
     #[test]
-    fn account_key_rejects_non_p256_keys() {
-        let p384 = PrivateKey::generate_p384().unwrap().to_pkcs8_pem().unwrap();
-        let error = AccountKey::from_pkcs8_pem(&p384).unwrap_err();
-        assert!(error.to_string().contains("P-256"), "{error}");
+    fn account_key_supports_p256_and_p384_and_rejects_other_keys() {
+        for algorithm in [KeyAlgorithm::EcdsaP256, KeyAlgorithm::EcdsaP384] {
+            let key = AccountKey::generate_with(algorithm).unwrap();
+            assert_eq!(key.algorithm(), algorithm);
+            let pem = key.to_pkcs8_pem().unwrap();
+            let restored = AccountKey::from_pkcs8_pem(&pem).unwrap();
+            assert_eq!(restored.algorithm(), algorithm);
+            assert_eq!(restored.to_pkcs8_pem().unwrap(), pem);
+        }
+
+        let p521 = PrivateKey::generate_p521().unwrap().to_pkcs8_pem().unwrap();
+        let error = AccountKey::from_pkcs8_pem(&p521).unwrap_err();
+        assert!(error.to_string().contains("P-256 or P-384"), "{error}");
 
         let rsa = PrivateKey::generate_rsa(certutils::RsaKeySize::Bits2048)
             .unwrap()
             .to_pkcs8_pem()
             .unwrap();
         let error = AccountKey::from_pkcs8_pem(&rsa).unwrap_err();
-        assert!(error.to_string().contains("P-256"), "{error}");
+        assert!(error.to_string().contains("P-256 or P-384"), "{error}");
+    }
+
+    #[test]
+    fn p384_account_request_uses_es384_and_verifies() {
+        let key = PrivateKey::generate_p384().unwrap();
+        let serialized = signed_request(
+            &key,
+            None,
+            "nonce-p384",
+            "https://ca.example/new-account",
+            br#"{"termsOfServiceAgreed":true}"#,
+        )
+        .unwrap();
+        let request: Value = serde_json::from_str(&serialized).unwrap();
+        let protected = decode_part(&request, "protected");
+        assert_eq!(protected["alg"], "ES384");
+        assert_eq!(protected["jwk"]["kty"], "EC");
+        assert_eq!(protected["jwk"]["crv"], "P-384");
+        assert!(protected["jwk"].get("d").is_none());
+
+        let signature =
+            JsonWebSignature::from_flattened_json_serialization(serialized.as_bytes()).unwrap();
+        let public_jwk = key.public_key().unwrap().to_jose_jwk().unwrap();
+        assert!(signature.verify_signature(&public_jwk).unwrap());
     }
 
     #[allow(dead_code)]
