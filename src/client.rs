@@ -8,8 +8,11 @@ use std::{
 use base64_simd::URL_SAFE_NO_PAD;
 use bytes::Bytes;
 use certutils::{Certificate, CertificateSigningRequest, DnsName, PrivateKey, SubjectAltName};
-use http_body_util::{BodyExt as _, Full, Limited};
-use hyper::{HeaderMap, Method, Request, StatusCode, Uri, header};
+use http::{HeaderMap, Method, Request, StatusCode, Uri, header};
+#[cfg(feature = "default-transport")]
+use http_body_util::Full;
+use http_body_util::{BodyExt as _, Limited};
+#[cfg(feature = "default-transport")]
 use hyper_util::{
     client::legacy::{Client, connect::HttpConnector},
     rt::TokioExecutor,
@@ -20,18 +23,18 @@ use jose4rs::{
 };
 use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::{Value, json};
+#[cfg(feature = "default-transport")]
 use tokio_aws_lc::{ClientConfig, TlsConnector, hyper::HttpsConnector};
 
 use crate::{
     Account, AccountCredentials, AccountKey, AccountOptions, AcmeProblem,
     Challenge as PresentedChallenge, ChallengeHandler, ChallengeType, Error, Http01Challenge,
-    IssuedCertificate,
+    HttpTransport, IssuedCertificate,
 };
-
-type HyperClient = Client<HttpsConnector, Full<Bytes>>;
 
 #[derive(Clone, Debug)]
 struct ClientOptions {
+    #[cfg(feature = "default-transport")]
     accept_invalid_certs: bool,
     allow_cross_origin_urls: bool,
     request_timeout: Duration,
@@ -72,8 +75,10 @@ impl AcmeClientBuilder {
         self
     }
 
-    /// Disable server certificate verification. Use only with a local test CA;
-    /// this permits interception of account and certificate traffic.
+    /// Disable server certificate verification for the built-in transport only.
+    /// Use only with a local test CA; this permits interception of account and
+    /// certificate traffic.
+    #[cfg(feature = "default-transport")]
     pub fn danger_accept_invalid_certs(mut self) -> Self {
         self.options.accept_invalid_certs = true;
         self
@@ -81,13 +86,13 @@ impl AcmeClientBuilder {
 
     /// Permit signed requests to URLs on a different scheme, host, or port than
     /// the directory URL. Use only for a CA known to split its ACME endpoints
-    /// across hosts; HTTPS and certificate verification still apply.
+    /// across hosts; the transport still controls TLS verification.
     pub fn allow_cross_origin_urls(mut self) -> Self {
         self.options.allow_cross_origin_urls = true;
         self
     }
 
-    /// Fetch the ACME directory and create the client.
+    /// Fetch the ACME directory using the built-in Hyper transport.
     ///
     /// # Errors
     ///
@@ -99,7 +104,55 @@ impl AcmeClientBuilder {
     /// # Panics
     ///
     /// May panic when polled outside a Tokio runtime with I/O and time enabled.
+    #[cfg(feature = "default-transport")]
     pub async fn build(self) -> Result<AcmeClient, Error> {
+        self.build_inner(|options| {
+            let mut config = ClientConfig::builder()
+                .alpn_protocols(&[b"http/1.1"])
+                .disable_ktls();
+            if options.accept_invalid_certs {
+                config = config.dangerous_disable_verification();
+            } else {
+                config = config.with_system_root_certs();
+            }
+            let tls = TlsConnector::new(Arc::new(config.build()?));
+            let mut http = HttpConnector::new();
+            http.set_nodelay(true);
+            http.enforce_http(false);
+            http.set_connect_timeout(Some(options.request_timeout));
+            let connector = HttpsConnector::with_http_connector(http, tls);
+            let client = Client::builder(TokioExecutor::new()).build::<_, Full<Bytes>>(connector);
+            Ok(Arc::new(client))
+        })
+        .await
+    }
+
+    /// Fetch the ACME directory using an existing HTTP transport.
+    ///
+    /// The transport owns TLS configuration and connection pooling. It can be
+    /// shared through `Arc` or by cloning a client that shares its pool.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if a timeout is zero, the directory URL or response is
+    /// invalid, or the request fails. The same origin checks, timeout and 1 MiB
+    /// response limit apply as with the built-in transport.
+    ///
+    /// # Panics
+    ///
+    /// May panic when polled outside a Tokio runtime with time enabled. The
+    /// transport may require additional runtime features.
+    pub async fn build_with_transport(
+        self,
+        transport: impl HttpTransport + 'static,
+    ) -> Result<AcmeClient, Error> {
+        self.build_inner(|_| Ok(Arc::new(transport))).await
+    }
+
+    async fn build_inner(
+        self,
+        make_transport: impl FnOnce(&ClientOptions) -> Result<Arc<dyn HttpTransport>, Error>,
+    ) -> Result<AcmeClient, Error> {
         let Self {
             directory_url,
             options,
@@ -110,26 +163,17 @@ impl AcmeClientBuilder {
         let origin = (!options.allow_cross_origin_urls)
             .then(|| Origin::parse(&directory_url))
             .transpose()?;
-        let mut config = ClientConfig::builder()
-            .alpn_protocols(&[b"http/1.1"])
-            .disable_ktls();
-        if options.accept_invalid_certs {
-            config = config.dangerous_disable_verification();
-        } else {
-            config = config.with_system_root_certs();
-        }
-        let tls = TlsConnector::new(Arc::new(config.build()?));
-        let mut http = HttpConnector::new();
-        http.set_nodelay(true);
-        http.enforce_http(false);
-        http.set_connect_timeout(Some(options.request_timeout));
-        let connector = HttpsConnector::with_http_connector(http, tls);
-        let inner = Client::builder(TokioExecutor::new()).build(connector);
-        let directory: Directory =
-            request(&inner, &options, Method::GET, &directory_url, Bytes::new())
-                .await?
-                .checked()?
-                .json()?;
+        let transport = make_transport(&options)?;
+        let directory: Directory = request(
+            transport.as_ref(),
+            &options,
+            Method::GET,
+            &directory_url,
+            Bytes::new(),
+        )
+        .await?
+        .checked()?
+        .json()?;
         for url in [
             &directory.new_nonce,
             &directory.new_account,
@@ -138,7 +182,7 @@ impl AcmeClientBuilder {
             check_origin(origin.as_ref(), url)?;
         }
         Ok(AcmeClient {
-            inner,
+            transport,
             directory_url,
             origin,
             directory,
@@ -185,10 +229,10 @@ fn check_origin(origin: Option<&Origin>, url: &str) -> Result<(), Error> {
     Ok(())
 }
 
-/// An ACME directory and a reusable HTTP connection pool.
+/// An ACME directory and a reusable HTTP transport.
 #[derive(Clone)]
 pub struct AcmeClient {
-    inner: HyperClient,
+    transport: Arc<dyn HttpTransport>,
     directory_url: String,
     origin: Option<Origin>,
     directory: Directory,
@@ -317,6 +361,7 @@ impl AcmeClient {
     /// # Panics
     ///
     /// May panic when polled outside a Tokio runtime with I/O and time enabled.
+    #[cfg(feature = "default-transport")]
     pub async fn new(directory_url: impl Into<String>) -> Result<Self, Error> {
         Self::builder(directory_url).build().await
     }
@@ -326,6 +371,7 @@ impl AcmeClient {
         AcmeClientBuilder {
             directory_url: directory_url.into(),
             options: ClientOptions {
+                #[cfg(feature = "default-transport")]
                 accept_invalid_certs: false,
                 allow_cross_origin_urls: false,
                 request_timeout: Duration::from_secs(30),
@@ -520,7 +566,7 @@ impl AcmeClient {
             .await?;
         }
         let ready = self.wait_for_order(account, &order_url, "ready").await?;
-        let certificate_key = PrivateKey::generate()?;
+        let certificate_key = PrivateKey::generate_p256()?;
         let csr = CertificateSigningRequest::builder()
             .dns_name(dns_name.clone())
             .build(&certificate_key)?;
@@ -708,7 +754,7 @@ impl AcmeClient {
                 nonce
             } else {
                 let response = request(
-                    &self.inner,
+                    self.transport.as_ref(),
                     &self.options,
                     Method::HEAD,
                     &self.directory.new_nonce,
@@ -724,8 +770,14 @@ impl AcmeClient {
                     .to_owned()
             };
             let body = signed_request(key, account_url, &nonce, url, payload)?;
-            let response =
-                request(&self.inner, &self.options, Method::POST, url, body.into()).await?;
+            let response = request(
+                self.transport.as_ref(),
+                &self.options,
+                Method::POST,
+                url,
+                body.into(),
+            )
+            .await?;
             if let Some(nonce) = response
                 .headers
                 .get("replay-nonce")
@@ -765,7 +817,7 @@ fn authorization_error(authorization: &Authorization) -> Error {
 }
 
 async fn request(
-    client: &HyperClient,
+    transport: &dyn HttpTransport,
     options: &ClientOptions,
     method: Method,
     url: &str,
@@ -779,9 +831,9 @@ async fn request(
     if is_post {
         request = request.header(header::CONTENT_TYPE, "application/jose+json");
     }
-    let request = request.body(Full::new(body))?;
+    let request = request.body(body)?;
     tokio::time::timeout(options.request_timeout, async {
-        let response = client.request(request).await?;
+        let response = transport.send(request).await?;
         let (parts, body) = response.into_parts();
         let body = Limited::new(body, 1024 * 1024).collect().await?.to_bytes();
         Ok(AcmeResponse {
@@ -828,9 +880,45 @@ fn signed_request(
 #[cfg(test)]
 mod tests {
     use base64_simd::URL_SAFE_NO_PAD;
+    use http::Response;
+    use http_body_util::{Full, LengthLimitError};
     use serde_json::Value;
 
     use super::*;
+    use crate::HttpTransportFuture;
+
+    struct DirectoryTransport(Bytes);
+
+    impl HttpTransport for DirectoryTransport {
+        fn send(&self, request: Request<Bytes>) -> HttpTransportFuture<'_> {
+            assert_eq!(request.method(), Method::GET);
+            assert_eq!(request.uri(), "https://ca.example/directory");
+            assert!(request.body().is_empty());
+            let body = Full::new(self.0.clone())
+                .map_err(Error::from)
+                .boxed_unsync();
+            Box::pin(async { Ok(Response::new(body)) })
+        }
+    }
+
+    #[tokio::test]
+    async fn custom_transport_preserves_response_limit() {
+        let builder = AcmeClient::builder("https://ca.example/directory");
+        let directory = Bytes::from_static(
+            br#"{"newNonce":"https://ca.example/nonce","newAccount":"https://ca.example/account","newOrder":"https://ca.example/order"}"#,
+        );
+        builder
+            .clone()
+            .build_with_transport(DirectoryTransport(directory))
+            .await
+            .unwrap();
+
+        let error = builder
+            .build_with_transport(DirectoryTransport(Bytes::from(vec![b' '; 1024 * 1024 + 1])))
+            .await
+            .unwrap_err();
+        assert!(error.is::<LengthLimitError>(), "{error}");
+    }
 
     fn decode_part(request: &Value, name: &str) -> Value {
         let encoded = request[name].as_str().unwrap();
@@ -840,7 +928,7 @@ mod tests {
 
     #[test]
     fn new_account_request_embeds_public_jwk() {
-        let key = PrivateKey::generate().unwrap();
+        let key = PrivateKey::generate_p256().unwrap();
         let request: Value = serde_json::from_str(
             &signed_request(
                 &key,
@@ -868,7 +956,7 @@ mod tests {
 
     #[test]
     fn account_request_uses_kid_and_supports_post_as_get() {
-        let key = PrivateKey::generate().unwrap();
+        let key = PrivateKey::generate_p256().unwrap();
         let request: Value = serde_json::from_str(
             &signed_request(
                 &key,

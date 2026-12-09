@@ -12,19 +12,33 @@ categories = ["authentication", "network-programming"]
 readme = "README.md"
 include = ["src/**", "tests/**", "scripts/**", "README.md", "LICENSE", "Cargo.toml"]
 
+[features]
+default = ["default-transport"]
+default-transport = ["hyper", "dep:tokio-aws-lc"]
+hyper = ["dep:http-body", "dep:hyper-util"]
+
 [dependencies]
-base64-simd = "0.8"
+base64-simd = "0"
 bytes = "1"
-certutils = { version = "0.1", features = ["jose4rs"] }
+certutils = { version = "0.4", features = ["jose4rs"] }
+http = "1"
+http-body = { version = "1", optional = true }
 http-body-util = "0.1"
-hyper = { version = "1", features = ["client", "http1"] }
-hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"] }
-jose4rs = "0.7"
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"], optional = true }
+jose4rs = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["time"] }
-tokio-aws-lc = { version = "0.5", features = ["hyper-client"] }
+tokio-aws-lc = { version = "0", features = ["hyper-client"], optional = true }
 
 [dev-dependencies]
-hyper = { version = "1", features = ["server"] }
+hyper = { version = "1", features = ["http1", "server"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net"] }
+
+[[test]]
+name = "issuance"
+required-features = ["default-transport"]
+
+[[test]]
+name = "pebble"
+required-features = ["default-transport"]

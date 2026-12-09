@@ -17,11 +17,14 @@ use certutils::{
 };
 use http_body_util::{BodyExt as _, Full};
 use hyper::{Method, Request, Response, body::Incoming, server::conn::http1, service::service_fn};
-use hyper_util::rt::TokioIo;
+use hyper_util::{
+    client::legacy::{Client, connect::HttpConnector},
+    rt::{TokioExecutor, TokioIo},
+};
 use jose4rs::{jwk::JsonWebKey, jws::JsonWebSignature};
 use serde_json::{Value, json};
 use tokio::{net::TcpListener, task::JoinHandle};
-use tokio_aws_lc::{ServerConfig, TlsAcceptor};
+use tokio_aws_lc::{ClientConfig, ServerConfig, TlsAcceptor, TlsConnector, hyper::HttpsConnector};
 
 const DOMAIN: &str = "test.example";
 
@@ -312,7 +315,7 @@ impl State {
                     _ => (now - hour, now + hour),
                 };
                 let key = if self.scenario == Scenario::WrongKey {
-                    PrivateKey::generate().unwrap().public_key().unwrap()
+                    PrivateKey::generate_p256().unwrap().public_key().unwrap()
                 } else {
                     csr.public_key().unwrap()
                 };
@@ -325,7 +328,7 @@ impl State {
                 .signed_by(&key, &self.issuer, &self.issuer_key)
                 .unwrap();
                 let intermediate = if self.scenario == Scenario::UnrelatedChain {
-                    let other_key = PrivateKey::generate().unwrap();
+                    let other_key = PrivateKey::generate_p256().unwrap();
                     Certificate::builder(
                         name("Test CA"),
                         self.issuer.validity().unwrap(),
@@ -387,7 +390,7 @@ impl TestCa {
     async fn start(scenario: Scenario) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("https://{}", listener.local_addr().unwrap());
-        let issuer_key = PrivateKey::generate().unwrap();
+        let issuer_key = PrivateKey::generate_p256().unwrap();
         let now = SystemTime::now();
         let issuer = Certificate::builder(
             name("Test CA"),
@@ -558,6 +561,37 @@ impl ChallengeHandler for MethodAwareHandler {
             _ => Err(std::io::Error::other("unsupported challenge method").into()),
         }
     }
+}
+
+#[tokio::test]
+async fn issues_certificate_using_a_shared_hyper_client() {
+    let ca = TestCa::start(Scenario::Success).await;
+    let url = format!("{}/directory", ca.state.lock().unwrap().base);
+    let config = ClientConfig::builder()
+        .dangerous_disable_verification()
+        .disable_ktls()
+        .build()
+        .unwrap();
+    let tls = TlsConnector::new(Arc::new(config));
+    let mut connector = HttpConnector::new();
+    connector.enforce_http(false);
+    let connector = HttpsConnector::with_http_connector(connector, tls);
+    let shared_client =
+        Arc::new(Client::builder(TokioExecutor::new()).build::<_, Full<Bytes>>(connector));
+
+    let client = AcmeClient::builder(url)
+        .request_timeout(Duration::from_secs(2))
+        .issuance_timeout(Duration::from_secs(2))
+        .poll_interval(Duration::from_millis(1))
+        .build_with_transport(Arc::clone(&shared_client))
+        .await
+        .unwrap();
+    let account = register(&client).await.unwrap();
+    client
+        .issue_certificate(&account, DOMAIN, &ca.handler(Behavior::Normal))
+        .await
+        .unwrap();
+    assert_eq!(ca.state.lock().unwrap().events.last(), Some(&"cleanup"));
 }
 
 #[tokio::test]

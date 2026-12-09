@@ -3,6 +3,7 @@
 #![deny(non_ascii_idents)]
 
 mod client;
+mod transport;
 
 use std::{fmt, future::Future, time::SystemTime};
 
@@ -10,6 +11,7 @@ use certutils::PrivateKey;
 use serde::{Deserialize, Serialize};
 
 pub use client::{AcmeClient, AcmeClientBuilder};
+pub use transport::{HttpResponseBody, HttpTransport, HttpTransportFuture};
 
 /// An error from the ACME server, transport, cryptography, or challenge handler.
 ///
@@ -46,7 +48,7 @@ impl AccountKey {
     /// Returns an error if cryptographic key generation fails.
     pub fn generate() -> Result<Self, Error> {
         Ok(Self {
-            inner: PrivateKey::generate()?,
+            inner: PrivateKey::generate_p256()?,
         })
     }
 

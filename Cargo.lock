@@ -9,6 +9,8 @@ dependencies = [
  "base64-simd",
  "bytes",
  "certutils",
+ "http",
+ "http-body",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -115,9 +117,9 @@ dependencies = [
 
 [[package]]
 name = "certutils"
-version = "0.1.1"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "191260f7d36be900c3bcd453cf4aa96a48c0bdda96095ed9b3f970872f0b4128"
+checksum = "d89044920783690b10711feb7db76908d92e11b4f999c68ffb36a3582c3e9a23"
 dependencies = [
  "aws-lc-sys",
  "jose4rs",
@@ -370,9 +372,9 @@ dependencies = [
 
 [[package]]
 name = "jose4rs"
-version = "0.7.0"
+version = "1.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "380dbf792530413b9b3d3b76dfb18f64aab1f0569d4d0c13e3108a235a5467cd"
+checksum = "0fa7f27ccacdbfc7609c850bfd572402ebb1afe0f3601fee8451f1646de5c412"
 dependencies = [
  "aws-lc-sys",
  "base64-simd",

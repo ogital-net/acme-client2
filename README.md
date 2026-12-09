@@ -25,6 +25,37 @@ not trusted by browsers. For Let's Encrypt, the directory URLs are:
 | Staging | `https://acme-staging-v02.api.letsencrypt.org/directory` |
 | Production | `https://acme-v02.api.letsencrypt.org/directory` |
 
+## Share an HTTP client
+
+The default feature, `default-transport`, provides the built-in Hyper client
+used by `AcmeClient::new()` and `AcmeClientBuilder::build()`. To reuse your own
+`hyper_util::client::legacy::Client`, keep the defaults or enable just the
+Hyper adapter:
+
+```toml
+acme-client2 = { version = "0.1", default-features = false, features = ["hyper"] }
+```
+
+Pass a clone to `build_with_transport()`. Cloning a Hyper legacy client shares
+its connection pool. You can also pass a clone of an `Arc` containing a client.
+The adapter supports request bodies that implement `From<bytes::Bytes>`, such
+as `http_body_util::Full<bytes::Bytes>`.
+
+```rust,ignore
+let acme = AcmeClient::builder(directory_url)
+    .build_with_transport(shared_client.clone())
+    .await?;
+```
+
+For a different backend, use `default-features = false` and implement
+`HttpTransport` on a wrapper around your client. It takes an
+`http::Request<bytes::Bytes>` and returns an `http::Response` with a streaming
+body. For Reqwest, configure `reqwest::redirect::Policy::none()`, return
+non-success responses without calling `error_for_status()`, and stream the
+response body rather than buffering it. Reqwest is not a dependency of this
+crate. The custom transport controls TLS and pooling; the ACME client still
+enforces its own timeout, response size limit, and origin checks.
+
 ## Register and persist an account
 
 Generate an `AccountKey` and save its `to_pkcs8_pem()` output in private storage
@@ -101,6 +132,7 @@ use acme_client2::{
     AccountCredentials, AcmeClient, Error, Http01Handler, IssuedCertificate,
 };
 
+# #[cfg(feature = "default-transport")]
 async fn issue(
     credentials: AccountCredentials,
     handler: &impl Http01Handler,
@@ -140,9 +172,10 @@ Request and issuance timeouts must be positive. Polling uses the larger of the
 configured interval and the CA's `Retry-After` value in seconds. Responses are
 limited to 1 MiB.
 
-TLS verification uses system root certificates. ACME URLs must share the
-directory's origin unless you explicitly enable `allow_cross_origin_urls()`.
-Use `danger_accept_invalid_certs()` only with a local test CA.
+The built-in transport verifies TLS with system root certificates. Use its
+`danger_accept_invalid_certs()` option only with a local test CA. ACME URLs
+must share the directory's origin unless you explicitly enable
+`allow_cross_origin_urls()`.
 
 Before returning a certificate, the client checks the leaf's DNS name, public
 key, and expiry, and verifies each certificate's signature against the next
