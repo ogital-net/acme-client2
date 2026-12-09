@@ -7,7 +7,7 @@ mod transport;
 
 use std::{fmt, future::Future, time::SystemTime};
 
-use certutils::PrivateKey;
+use certutils::{PrivateKey, SignatureAlgorithm};
 use serde::{Deserialize, Serialize};
 
 #[cfg(feature = "default-transport")]
@@ -60,9 +60,15 @@ impl AccountKey {
     ///
     /// Returns an error if the PEM cannot be decoded or the key is unsupported.
     pub fn from_pkcs8_pem(pem: &str) -> Result<Self, Error> {
-        Ok(Self {
-            inner: PrivateKey::from_pkcs8_pem(pem)?,
-        })
+        let inner = PrivateKey::from_pkcs8_pem(pem)?;
+        if inner.algorithm() != SignatureAlgorithm::EcdsaP256Sha256 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "ACME account keys must use ECDSA P-256",
+            )
+            .into());
+        }
+        Ok(Self { inner })
     }
 
     /// Export the private key. Store this securely; it controls the CA account.

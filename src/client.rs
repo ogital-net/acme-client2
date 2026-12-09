@@ -4,16 +4,16 @@ use std::{
     fmt,
     net::IpAddr,
     sync::{Arc, Mutex, PoisonError},
-    time::{Duration, SystemTime},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use base64_simd::URL_SAFE_NO_PAD;
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use certutils::{Certificate, CertificateSigningRequest, DnsName, PrivateKey, SubjectAltName};
 use http::{HeaderMap, Method, Request, StatusCode, Uri, header};
+use http_body_util::BodyExt as _;
 #[cfg(feature = "default-transport")]
 use http_body_util::Full;
-use http_body_util::{BodyExt as _, Limited};
 #[cfg(feature = "default-transport")]
 use hyper_util::{
     client::legacy::{Client, connect::HttpConnector},
@@ -31,7 +31,7 @@ use tokio_aws_lc::{ClientConfig, TlsConnector, hyper::HttpsConnector};
 use crate::{
     Account, AccountCredentials, AccountKey, AccountOptions, AcmeProblem,
     Challenge as PresentedChallenge, ChallengeHandler, ChallengeType, Error, Http01Challenge,
-    HttpTransport, IssuedCertificate,
+    HttpResponseBody, HttpTransport, IssuedCertificate,
 };
 
 /// The built-in Hyper client with TLS backed by AWS-LC.
@@ -165,9 +165,8 @@ impl AcmeClientBuilder {
         if options.request_timeout.is_zero() || options.issuance_timeout.is_zero() {
             return Err(invalid_data("ACME timeouts must be positive"));
         }
-        let origin = (!options.allow_cross_origin_urls)
-            .then(|| Origin::parse(&directory_url))
-            .transpose()?;
+        let directory_origin = Origin::parse(&directory_url)?;
+        let origin = (!options.allow_cross_origin_urls).then_some(directory_origin);
         let transport = make_transport(&options)?;
         let directory: Directory = request(
             &transport,
@@ -197,7 +196,7 @@ impl AcmeClientBuilder {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 struct Origin {
     scheme: String,
     host: String,
@@ -211,21 +210,32 @@ impl Origin {
             .scheme_str()
             .ok_or_else(|| invalid_data("ACME URL must be absolute"))?
             .to_ascii_lowercase();
-        let host = uri
-            .host()
-            .ok_or_else(|| invalid_data("ACME URL must have a host"))?
-            .to_ascii_lowercase();
-        let port = uri
-            .port_u16()
-            .unwrap_or(if scheme == "http" { 80 } else { 443 });
+        let default_port = match scheme.as_str() {
+            "http" => 80,
+            "https" => 443,
+            _ => return Err(invalid_data("ACME URL must use http or https")),
+        };
+        let authority = uri
+            .authority()
+            .ok_or_else(|| invalid_data("ACME URL must have a host"))?;
+        if authority.as_str().contains('@') {
+            return Err(invalid_data("ACME URL must not contain userinfo"));
+        }
+        let host = authority.host().to_ascii_lowercase();
+        if host.is_empty() {
+            return Err(invalid_data("ACME URL must have a host"));
+        }
+        let port = uri.port_u16().unwrap_or(default_port);
         Ok(Self { scheme, host, port })
     }
 }
 
-/// Keeps signed account requests on the CA that served the directory.
+/// Validates an ACME URL and keeps signed account requests on the CA that
+/// served the directory unless cross-origin URLs are explicitly allowed.
 fn check_origin(origin: Option<&Origin>, url: &str) -> Result<(), Error> {
+    let parsed = Origin::parse(url)?;
     if let Some(origin) = origin
-        && Origin::parse(url)? != *origin
+        && parsed != *origin
     {
         return Err(invalid_data(format!(
             "ACME URL {url} is on a different origin than the directory"
@@ -315,8 +325,9 @@ struct Order {
     status: String,
     #[serde(default)]
     authorizations: Vec<String>,
-    finalize: String,
+    finalize: Option<String>,
     certificate: Option<String>,
+    error: Option<Problem>,
 }
 
 #[derive(Deserialize)]
@@ -341,6 +352,7 @@ struct Challenge {
     #[serde(rename = "type")]
     kind: String,
     url: String,
+    status: Option<String>,
     token: Option<String>,
     error: Option<Problem>,
 }
@@ -426,6 +438,7 @@ impl<T: HttpTransport> AcmeClient<T> {
             )
             .await?;
         let url = response.location()?;
+        check_origin(self.origin.as_ref(), &url)?;
         let resource: AccountResource = response.json()?;
         if resource.status != "valid" {
             return Err(invalid_data(format!("ACME account is {}", resource.status)));
@@ -442,14 +455,18 @@ impl<T: HttpTransport> AcmeClient<T> {
     ///
     /// # Errors
     ///
-    /// Returns an error if the directory URL differs or the private key cannot
-    /// be decoded. The account's existence is checked by the CA on later requests.
+    /// Returns an error if the directory URL differs, the account URL is
+    /// invalid or on a different origin (unless
+    /// [`AcmeClientBuilder::allow_cross_origin_urls`] is set), or the private
+    /// key cannot be decoded. The account's existence is checked by the CA on
+    /// later requests.
     pub fn restore_account(&self, credentials: AccountCredentials) -> Result<Account, Error> {
         if credentials.directory_url != self.directory_url {
             return Err(invalid_data(
                 "ACME account belongs to a different directory",
             ));
         }
+        check_origin(self.origin.as_ref(), &credentials.account_url)?;
         Ok(Account {
             key: AccountKey::from_pkcs8_pem(&credentials.private_key_pem)?,
             url: credentials.account_url,
@@ -471,9 +488,10 @@ impl<T: HttpTransport> AcmeClient<T> {
     /// supported.
     ///
     /// Polling continues until the issuance timeout, using the larger of the
-    /// configured poll interval and the CA's `Retry-After` (in seconds). If issuance
-    /// fails after the order is finalized, the CA may have issued a certificate
-    /// whose private key is discarded; size the issuance timeout generously.
+    /// configured poll interval and the CA's `Retry-After` header (delay-seconds
+    /// or HTTP-date), capped at the issuance timeout. If issuance fails after
+    /// the order is finalized, the CA may have issued a certificate whose
+    /// private key is discarded; size the issuance timeout generously.
     ///
     /// Cleanup is attempted for every presented challenge, including after
     /// timeout or a partially failed `present`. An issuance error takes
@@ -510,7 +528,7 @@ impl<T: HttpTransport> AcmeClient<T> {
         if domain.parse::<IpAddr>().is_ok() {
             return Err(invalid_data("IP address identifiers are not supported"));
         }
-        let dns_name = DnsName::new(domain)?;
+        let dns_name = DnsName::new(domain.to_ascii_lowercase())?;
         let mut presented = Vec::new();
         let expires_at = SystemTime::now()
             .checked_add(self.options.issuance_timeout)
@@ -558,12 +576,16 @@ impl<T: HttpTransport> AcmeClient<T> {
             )
             .await?;
         let order_url = response.location()?;
+        check_origin(self.origin.as_ref(), &order_url)?;
         let order: Order = response.json()?;
         if !matches!(order.status.as_str(), "pending" | "ready") {
-            return Err(invalid_data(format!(
-                "unexpected new ACME order status: {}",
-                order.status
-            )));
+            return Err(order_error(&order));
+        }
+        if let Some(finalize_url) = &order.finalize {
+            check_origin(self.origin.as_ref(), finalize_url)?;
+        }
+        for authorization_url in &order.authorizations {
+            check_origin(self.origin.as_ref(), authorization_url)?;
         }
         for authorization_url in &order.authorizations {
             self.complete_authorization(
@@ -576,57 +598,43 @@ impl<T: HttpTransport> AcmeClient<T> {
             )
             .await?;
         }
-        let ready = self.wait_for_order(account, &order_url, "ready").await?;
+        let ready = if order.status == "ready" {
+            order
+        } else {
+            self.wait_for_order(account, &order_url, "ready").await?
+        };
+        let finalize_url = ready
+            .finalize
+            .as_deref()
+            .ok_or_else(|| invalid_data("ACME order has no finalize URL"))?;
         let certificate_key = PrivateKey::generate_p256()?;
         let csr = CertificateSigningRequest::builder()
             .dns_name(dns_name.clone())
             .build(&certificate_key)?;
-        self.account_post(
-            account,
-            &ready.finalize,
-            &serde_json::to_vec(&json!({
-                "csr": URL_SAFE_NO_PAD.encode_to_string(csr.as_der())
-            }))?,
-        )
-        .await?;
-        let order = self.wait_for_order(account, &order_url, "valid").await?;
+        let response = self
+            .account_post(
+                account,
+                finalize_url,
+                &serde_json::to_vec(&json!({
+                    "csr": URL_SAFE_NO_PAD.encode_to_string(csr.as_der())
+                }))?,
+            )
+            .await?;
+        let finalized: Order = response.json()?;
+        let order = match finalized.status.as_str() {
+            "valid" => finalized,
+            "ready" | "processing" => {
+                tokio::time::sleep(self.poll_delay(&response)).await;
+                self.wait_for_order(account, &order_url, "valid").await?
+            }
+            _ => return Err(order_error(&finalized)),
+        };
         let certificate_url = order
             .certificate
             .ok_or_else(|| invalid_data("valid ACME order has no certificate URL"))?;
         let response = self.account_post(account, &certificate_url, b"").await?;
         let certificate_pem = String::from_utf8(response.body.to_vec())?;
-        let chain = Certificate::from_pem_chain(&certificate_pem)?;
-        let leaf = chain
-            .first()
-            .ok_or_else(|| invalid_data("ACME server returned an empty certificate chain"))?;
-        if !leaf.subject_alt_names()?.iter().any(|name| {
-            matches!(name, SubjectAltName::Dns(name) if name.as_str().eq_ignore_ascii_case(dns_name.as_str()))
-        }) {
-            return Err(invalid_data("issued certificate does not contain the requested DNS name"));
-        }
-        if leaf.public_key()? != certificate_key.public_key()? {
-            return Err(invalid_data(
-                "issued certificate does not match the private key",
-            ));
-        }
-        for pair in chain.windows(2) {
-            if pair[0].issuer()? != pair[1].subject()?
-                || pair[0].verify_signature(&pair[1].public_key()?).is_err()
-            {
-                return Err(invalid_data(
-                    "ACME certificate chain is not correctly ordered or signed",
-                ));
-            }
-        }
-        let validity = leaf.validity()?;
-        if validity.not_after() <= SystemTime::now() {
-            return Err(invalid_data("issued certificate has expired"));
-        }
-        Ok(IssuedCertificate {
-            certificate_pem,
-            private_key_pem: certificate_key.to_pkcs8_pem()?,
-            not_after: validity.not_after(),
-        })
+        validate_certificate_chain(certificate_pem, &dns_name, &certificate_key)
     }
 
     async fn complete_authorization(
@@ -653,18 +661,22 @@ impl<T: HttpTransport> AcmeClient<T> {
         match authorization.status.as_str() {
             "valid" => return Ok(()),
             "pending" => {}
-            _ => return Err(authorization_error(&authorization)),
+            _ => return Err(authorization_error(&authorization, None)),
         }
         let (challenge, challenge_type) = authorization
             .challenges
             .into_iter()
             .find_map(|challenge| {
+                if challenge.status.as_deref() == Some("invalid") {
+                    return None;
+                }
                 let challenge_type = ChallengeType::from_acme(&challenge.kind)?;
                 handler
                     .supports(challenge_type)
                     .then_some((challenge, challenge_type))
             })
             .ok_or_else(|| invalid_data("ACME authorization has no supported challenge"))?;
+        check_origin(self.origin.as_ref(), &challenge.url)?;
         let token = challenge
             .token
             .ok_or_else(|| invalid_data("ACME challenge has no token"))?;
@@ -694,7 +706,7 @@ impl<T: HttpTransport> AcmeClient<T> {
             match authorization.status.as_str() {
                 "valid" => return Ok(()),
                 "pending" => {}
-                _ => return Err(authorization_error(&authorization)),
+                _ => return Err(authorization_error(&authorization, Some(&challenge.url))),
             }
         }
     }
@@ -717,10 +729,7 @@ impl<T: HttpTransport> AcmeClient<T> {
                 _ => false,
             };
             if !waiting {
-                return Err(invalid_data(format!(
-                    "unexpected ACME order status: {}",
-                    order.status
-                )));
+                return Err(order_error(&order));
             }
             tokio::time::sleep(self.poll_delay(&response)).await;
         }
@@ -731,10 +740,11 @@ impl<T: HttpTransport> AcmeClient<T> {
             .headers
             .get(header::RETRY_AFTER)
             .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.trim().parse().ok())
-            .map(Duration::from_secs)
+            .and_then(|value| parse_retry_after(value, SystemTime::now()))
             .unwrap_or_default();
-        retry_after.max(self.options.poll_interval)
+        retry_after
+            .max(self.options.poll_interval)
+            .min(self.options.issuance_timeout)
     }
 
     async fn account_post(
@@ -755,12 +765,16 @@ impl<T: HttpTransport> AcmeClient<T> {
         payload: &[u8],
     ) -> Result<AcmeResponse, Error> {
         check_origin(self.origin.as_ref(), url)?;
+        let mut retry_nonce = None;
         for attempt in 0..3 {
-            let cached = self
-                .nonce
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take();
+            let cached = if attempt == 0 {
+                self.nonce
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .take()
+            } else {
+                retry_nonce.take()
+            };
             let nonce = if let Some(nonce) = cached {
                 nonce
             } else {
@@ -773,12 +787,8 @@ impl<T: HttpTransport> AcmeClient<T> {
                 )
                 .await?
                 .checked()?;
-                response
-                    .headers
-                    .get("replay-nonce")
+                extract_nonce(&response.headers)
                     .ok_or_else(|| invalid_data("ACME nonce response has no Replay-Nonce header"))?
-                    .to_str()?
-                    .to_owned()
             };
             let body = signed_request(key, account_url, &nonce, url, payload)?;
             let response = request(
@@ -789,20 +799,21 @@ impl<T: HttpTransport> AcmeClient<T> {
                 body.into(),
             )
             .await?;
-            if let Some(nonce) = response
-                .headers
-                .get("replay-nonce")
-                .and_then(|nonce| nonce.to_str().ok())
-            {
-                *self.nonce.lock().unwrap_or_else(PoisonError::into_inner) = Some(nonce.to_owned());
-            }
+            let response_nonce = extract_nonce(&response.headers);
             if response.status.is_success() {
+                if let Some(nonce) = response_nonce {
+                    *self.nonce.lock().unwrap_or_else(PoisonError::into_inner) = Some(nonce);
+                }
                 return Ok(response);
             }
             let is_bad_nonce = serde_json::from_slice::<Value>(&response.body)
                 .is_ok_and(|problem| problem["type"] == "urn:ietf:params:acme:error:badNonce");
             if is_bad_nonce && attempt < 2 {
+                retry_nonce = response_nonce;
                 continue;
+            }
+            if let Some(nonce) = response_nonce {
+                *self.nonce.lock().unwrap_or_else(PoisonError::into_inner) = Some(nonce);
             }
             return response.checked();
         }
@@ -810,21 +821,199 @@ impl<T: HttpTransport> AcmeClient<T> {
     }
 }
 
-fn authorization_error(authorization: &Authorization) -> Error {
-    let reason = authorization
-        .challenges
-        .iter()
-        .find_map(|challenge| challenge.error.as_ref())
-        .and_then(|problem| match (&problem.kind, &problem.detail) {
-            (Some(kind), Some(detail)) => Some(format!(": {kind}: {detail}")),
-            (Some(text), None) | (None, Some(text)) => Some(format!(": {text}")),
-            (None, None) => None,
+fn validate_certificate_chain(
+    certificate_pem: String,
+    dns_name: &DnsName,
+    certificate_key: &PrivateKey,
+) -> Result<IssuedCertificate, Error> {
+    let chain = Certificate::from_pem_chain(&certificate_pem)?;
+    let leaf = chain
+        .first()
+        .ok_or_else(|| invalid_data("ACME server returned an empty certificate chain"))?;
+    if !leaf.subject_alt_names()?.iter().any(|name| {
+        matches!(name, SubjectAltName::Dns(name) if name.as_str().eq_ignore_ascii_case(dns_name.as_str()))
+    }) {
+        return Err(invalid_data(
+            "issued certificate does not contain the requested DNS name",
+        ));
+    }
+    if leaf.public_key()? != certificate_key.public_key()? {
+        return Err(invalid_data(
+            "issued certificate does not match the private key",
+        ));
+    }
+    for pair in chain.windows(2) {
+        if pair[0].issuer()? != pair[1].subject()?
+            || pair[0].verify_signature(&pair[1].public_key()?).is_err()
+        {
+            return Err(invalid_data(
+                "ACME certificate chain is not correctly ordered or signed",
+            ));
+        }
+    }
+    let validity = leaf.validity()?;
+    if validity.not_after() <= SystemTime::now() {
+        return Err(invalid_data("issued certificate has expired"));
+    }
+    Ok(IssuedCertificate {
+        certificate_pem,
+        private_key_pem: certificate_key.to_pkcs8_pem()?,
+        not_after: validity.not_after(),
+    })
+}
+
+fn format_problem(problem: &Problem) -> Option<String> {
+    match (&problem.kind, &problem.detail) {
+        (Some(kind), Some(detail)) => Some(format!(": {kind}: {detail}")),
+        (Some(text), None) | (None, Some(text)) => Some(format!(": {text}")),
+        (None, None) => None,
+    }
+}
+
+fn order_error(order: &Order) -> Error {
+    let reason = order
+        .error
+        .as_ref()
+        .and_then(format_problem)
+        .unwrap_or_default();
+    invalid_data(format!("ACME order is {}{reason}", order.status))
+}
+
+fn authorization_error(authorization: &Authorization, selected_url: Option<&str>) -> Error {
+    let selected = selected_url.and_then(|url| {
+        authorization
+            .challenges
+            .iter()
+            .find(|challenge| challenge.url == url)
+            .and_then(|challenge| challenge.error.as_ref())
+    });
+    let reason = selected
+        .or_else(|| {
+            authorization
+                .challenges
+                .iter()
+                .find_map(|challenge| challenge.error.as_ref())
         })
+        .and_then(format_problem)
         .unwrap_or_default();
     invalid_data(format!(
         "ACME authorization is {}{reason}",
         authorization.status
     ))
+}
+
+fn extract_nonce(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("replay-nonce")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|nonce| !nonce.is_empty())
+        .map(str::to_owned)
+}
+
+fn parse_retry_after(value: &str, now: SystemTime) -> Option<Duration> {
+    let value = value.trim();
+    if let Ok(seconds) = value.parse::<u64>() {
+        return Some(Duration::from_secs(seconds));
+    }
+    let target = parse_http_date(value)?;
+    Some(target.duration_since(now).unwrap_or(Duration::ZERO))
+}
+
+fn parse_http_date(value: &str) -> Option<SystemTime> {
+    let parts: Vec<&str> = value.split_ascii_whitespace().collect();
+    let (year, month, day, time) = match parts.as_slice() {
+        // IMF-fixdate: Sun, 06 Nov 1994 08:49:37 GMT
+        [day_name, day, month, year, time, "GMT"] if day_name.ends_with(',') => {
+            let year: i64 = year.parse().ok()?;
+            let month = parse_month(month)?;
+            let day: u8 = day.parse().ok()?;
+            (year, month, day, *time)
+        }
+        // RFC 850: Sunday, 06-Nov-94 08:49:37 GMT
+        [day_name, date, time, "GMT"] if day_name.ends_with(',') => {
+            let mut date_parts = date.split('-');
+            let day: u8 = date_parts.next()?.parse().ok()?;
+            let month = parse_month(date_parts.next()?)?;
+            let year_str = date_parts.next()?;
+            if date_parts.next().is_some() || year_str.len() != 2 {
+                return None;
+            }
+            let short_year: i64 = year_str.parse().ok()?;
+            let year = if short_year < 70 {
+                2000 + short_year
+            } else {
+                1900 + short_year
+            };
+            (year, month, day, *time)
+        }
+        // asctime: Sun Nov  6 08:49:37 1994
+        [_, month, day, time, year] => {
+            let year: i64 = year.parse().ok()?;
+            let month = parse_month(month)?;
+            let day: u8 = day.parse().ok()?;
+            (year, month, day, *time)
+        }
+        _ => return None,
+    };
+    if !(1970..=9999).contains(&year) || day == 0 || day > days_in_month(year, month) {
+        return None;
+    }
+    let (hour, minute, second) = parse_hms(time)?;
+    let days = u64::try_from(days_from_civil(year, month, day)).ok()?;
+    let seconds = days
+        .checked_mul(86_400)?
+        .checked_add(u64::from(hour) * 3_600 + u64::from(minute) * 60 + u64::from(second))?;
+    UNIX_EPOCH.checked_add(Duration::from_secs(seconds))
+}
+
+fn parse_month(month: &str) -> Option<u8> {
+    match month {
+        "Jan" => Some(1),
+        "Feb" => Some(2),
+        "Mar" => Some(3),
+        "Apr" => Some(4),
+        "May" => Some(5),
+        "Jun" => Some(6),
+        "Jul" => Some(7),
+        "Aug" => Some(8),
+        "Sep" => Some(9),
+        "Oct" => Some(10),
+        "Nov" => Some(11),
+        "Dec" => Some(12),
+        _ => None,
+    }
+}
+
+fn parse_hms(value: &str) -> Option<(u8, u8, u8)> {
+    let mut parts = value.split(':');
+    let hour: u8 = parts.next()?.parse().ok()?;
+    let minute: u8 = parts.next()?.parse().ok()?;
+    let second: u8 = parts.next()?.parse().ok()?;
+    if parts.next().is_some() || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+    Some((hour, minute, second))
+}
+
+fn days_in_month(year: i64, month: u8) -> u8 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 => 29,
+        2 => 28,
+        _ => 0,
+    }
+}
+
+fn days_from_civil(year: i64, month: u8, day: u8) -> i64 {
+    let year = year - i64::from(month <= 2);
+    let era = year.div_euclid(400);
+    let yoe = year.rem_euclid(400);
+    let month = i64::from(month);
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + i64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
 }
 
 async fn request(
@@ -843,11 +1032,11 @@ async fn request(
         request = request.header(header::CONTENT_TYPE, "application/jose+json");
     }
     let request = request.body(body)?;
-    tokio::time::timeout(options.request_timeout, async {
+    tokio::time::timeout(options.request_timeout, async move {
         let response = transport.send(request).await?;
         let (parts, body) = response.into_parts();
-        let body = Limited::new(body, 1024 * 1024).collect().await?.to_bytes();
-        Ok(AcmeResponse {
+        let body = read_body(body, 1024 * 1024).await?;
+        Ok::<AcmeResponse, Error>(AcmeResponse {
             status: parts.status,
             headers: parts.headers,
             body,
@@ -855,6 +1044,20 @@ async fn request(
     })
     .await
     .map_err(|_| invalid_data("ACME HTTP request timed out"))?
+}
+
+async fn read_body(mut body: HttpResponseBody, limit: usize) -> Result<Bytes, Error> {
+    let mut buffer = BytesMut::new();
+    while let Some(frame) = body.frame().await {
+        let frame = frame?;
+        if let Some(data) = frame.data_ref() {
+            if data.len() > limit.saturating_sub(buffer.len()) {
+                return Err(invalid_data("ACME HTTP response exceeded 1 MiB limit"));
+            }
+            buffer.extend_from_slice(data);
+        }
+    }
+    Ok(buffer.freeze())
 }
 
 fn valid_token(token: &str) -> bool {
@@ -892,11 +1095,10 @@ fn signed_request(
 mod tests {
     use base64_simd::URL_SAFE_NO_PAD;
     use http::Response;
-    use http_body_util::{Full, LengthLimitError};
+    use http_body_util::Full;
     use serde_json::Value;
 
     use super::*;
-    use crate::HttpResponseBody;
 
     #[derive(Clone)]
     struct DirectoryTransport(Bytes);
@@ -929,7 +1131,7 @@ mod tests {
             .build_with_transport(DirectoryTransport(Bytes::from(vec![b' '; 1024 * 1024 + 1])))
             .await
             .unwrap_err();
-        assert!(error.is::<LengthLimitError>(), "{error}");
+        assert!(error.to_string().contains("1 MiB limit"), "{error}");
     }
 
     fn decode_part(request: &Value, name: &str) -> Value {
@@ -985,5 +1187,99 @@ mod tests {
         assert_eq!(protected["kid"], "https://ca.example/account/1");
         assert!(protected.get("jwk").is_none());
         assert_eq!(request["payload"], "");
+    }
+
+    #[test]
+    fn origin_validation_rejects_bad_schemes_and_userinfo() {
+        assert_eq!(
+            Origin::parse("https://CA.EXAMPLE:443/dir").unwrap(),
+            Origin::parse("https://ca.example/other").unwrap()
+        );
+        for url in [
+            "/relative/path",
+            "ftp://ca.example/dir",
+            "https://user@ca.example/dir",
+            "https://user:pass@ca.example/dir",
+        ] {
+            assert!(Origin::parse(url).is_err(), "expected error for {url}");
+        }
+    }
+
+    #[test]
+    fn retry_after_parses_seconds_and_http_dates() {
+        let base = UNIX_EPOCH + Duration::from_secs(784_111_770);
+        assert_eq!(
+            parse_retry_after(" 15 ", base),
+            Some(Duration::from_secs(15))
+        );
+        assert_eq!(
+            parse_retry_after("Sun, 06 Nov 1994 08:49:37 GMT", base),
+            Some(Duration::from_secs(7))
+        );
+        assert_eq!(
+            parse_retry_after("Sunday, 06-Nov-94 08:49:37 GMT", base),
+            Some(Duration::from_secs(7))
+        );
+        assert_eq!(
+            parse_retry_after("Sun Nov  6 08:49:37 1994", base),
+            Some(Duration::from_secs(7))
+        );
+        assert_eq!(
+            parse_retry_after(
+                "Sun, 06 Nov 1994 08:49:37 GMT",
+                base + Duration::from_secs(30)
+            ),
+            Some(Duration::ZERO)
+        );
+        assert_eq!(
+            parse_retry_after("Tue, 29 Feb 2023 00:00:00 GMT", base),
+            None
+        );
+        assert_eq!(
+            parse_retry_after("Thu, 29 Feb 2024 00:00:00 GMT", UNIX_EPOCH),
+            Some(Duration::from_secs(1_709_164_800))
+        );
+        assert_eq!(parse_retry_after("not-a-date", base), None);
+    }
+
+    #[test]
+    fn extract_nonce_ignores_blank_values() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(extract_nonce(&headers), None);
+        headers.insert("replay-nonce", "   ".parse().unwrap());
+        assert_eq!(extract_nonce(&headers), None);
+        headers.insert("replay-nonce", " nonce-abc ".parse().unwrap());
+        assert_eq!(extract_nonce(&headers), Some("nonce-abc".to_owned()));
+    }
+
+    #[test]
+    fn account_key_rejects_non_p256_keys() {
+        let p384 = PrivateKey::generate_p384().unwrap().to_pkcs8_pem().unwrap();
+        let error = AccountKey::from_pkcs8_pem(&p384).unwrap_err();
+        assert!(error.to_string().contains("P-256"), "{error}");
+
+        let rsa = PrivateKey::generate_rsa(certutils::RsaKeySize::Bits2048)
+            .unwrap()
+            .to_pkcs8_pem()
+            .unwrap();
+        let error = AccountKey::from_pkcs8_pem(&rsa).unwrap_err();
+        assert!(error.to_string().contains("P-256"), "{error}");
+    }
+
+    #[allow(dead_code)]
+    fn assert_send<F: std::future::Future + Send>(_: F) {}
+
+    #[allow(dead_code)]
+    fn check_futures<T: HttpTransport, H: ChallengeHandler>(
+        builder: AcmeClientBuilder,
+        transport: T,
+        client: &AcmeClient<T>,
+        key: AccountKey,
+        account: &Account,
+        handler: &H,
+    ) {
+        assert_send(builder.build_with_transport(transport));
+        assert_send(client.create_account(key, AccountOptions::new()));
+        assert_send(client.issue_certificate(account, "example.com", handler));
     }
 }

@@ -32,12 +32,17 @@ const DOMAIN: &str = "test.example";
 enum Scenario {
     Success,
     BadNonceOnce,
+    BadNonceNoHeader,
     BadNonceAlways,
     InvalidAuthorization,
     UnsafeToken,
     WrongAuthorization,
     AlreadyAuthorized,
+    ImmediateReadyOrder,
     PendingForever,
+    HugeRetryAfter,
+    SynchronousFinalize,
+    InvalidFinalizeOrder,
     WrongDomain,
     WrongKey,
     Expired,
@@ -45,6 +50,10 @@ enum Scenario {
     UnrelatedChain,
     MissingCertificate,
     MissingLocation,
+    CrossOriginAccountLocation,
+    CrossOriginOrderLocation,
+    CrossOriginChallenge,
+    InvalidThenPendingChallenge,
     DeactivatedAccount,
     CrossOriginAuthorization,
 }
@@ -94,8 +103,11 @@ impl State {
 
     fn dispatch(&mut self, request: Request<Bytes>) -> Response<Full<Bytes>> {
         let is_post = request.method() == Method::POST;
+        let omit_nonce = self.scenario == Scenario::BadNonceNoHeader
+            && request.uri().path() == "/account"
+            && self.registrations == 0;
         let mut response = self.route(request);
-        if is_post && !response.headers().contains_key("replay-nonce") {
+        if is_post && !omit_nonce && !response.headers().contains_key("replay-nonce") {
             self.response_nonces += 1;
             let nonce = format!("response-{}", self.response_nonces);
             self.nonces.insert(nonce.clone());
@@ -169,6 +181,15 @@ impl State {
         match path {
             "/account" => {
                 self.registrations += 1;
+                if self.scenario == Scenario::BadNonceNoHeader && self.registrations == 1 {
+                    return json_response(
+                        400,
+                        json!({
+                            "type": "urn:ietf:params:acme:error:badNonce",
+                            "detail": "fetch fresh nonce"
+                        }),
+                    );
+                }
                 if self.scenario == Scenario::BadNonceAlways
                     || (self.scenario == Scenario::BadNonceOnce && self.registrations == 1)
                 {
@@ -195,9 +216,14 @@ impl State {
                 };
                 let mut response = json_response(201, json!({ "status": account_status }));
                 if self.scenario != Scenario::MissingLocation {
+                    let location_base = if self.scenario == Scenario::CrossOriginAccountLocation {
+                        self.alternate_base()
+                    } else {
+                        self.base.clone()
+                    };
                     response.headers_mut().insert(
                         "location",
-                        format!("{}/account/1", self.base).parse().unwrap(),
+                        format!("{location_base}/account/1").parse().unwrap(),
                     );
                 }
                 response
@@ -208,18 +234,37 @@ impl State {
                     payload["identifiers"],
                     json!([{ "type": "dns", "value": DOMAIN }])
                 );
-                let mut response = json_response(201, self.order("pending"));
+                let initial_status = if self.scenario == Scenario::ImmediateReadyOrder {
+                    self.ready = true;
+                    "ready"
+                } else {
+                    "pending"
+                };
+                let mut response = json_response(201, self.order(initial_status));
+                let location_base = if self.scenario == Scenario::CrossOriginOrderLocation {
+                    self.alternate_base()
+                } else {
+                    self.base.clone()
+                };
                 response.headers_mut().insert(
                     "location",
-                    format!("{}/order/1", self.base).parse().unwrap(),
+                    format!("{location_base}/order/1").parse().unwrap(),
                 );
                 response
             }
             "/auth/1" => {
                 assert!(payload.is_empty());
-                let status = if self.scenario == Scenario::AlreadyAuthorized {
+                let status = if matches!(
+                    self.scenario,
+                    Scenario::AlreadyAuthorized | Scenario::ImmediateReadyOrder
+                ) {
                     "valid"
-                } else if !self.acknowledged || self.scenario == Scenario::PendingForever {
+                } else if !self.acknowledged
+                    || matches!(
+                        self.scenario,
+                        Scenario::PendingForever | Scenario::HugeRetryAfter
+                    )
+                {
                     "pending"
                 } else if self.scenario == Scenario::InvalidAuthorization {
                     "invalid"
@@ -227,11 +272,18 @@ impl State {
                     "valid"
                 };
                 let failed = status == "invalid";
-                let challenges: Vec<_> = self.challenge_types.iter().map(|kind| {
+                let mut challenges: Vec<_> = self.challenge_types.iter().map(|kind| {
                     let path = if *kind == "http-01" { "1" } else { "unsupported" };
+                    let challenge_base = if self.scenario == Scenario::CrossOriginChallenge
+                        && *kind == "http-01"
+                    {
+                        self.alternate_base()
+                    } else {
+                        self.base.clone()
+                    };
                     json!({
                         "type": kind,
-                        "url": format!("{}/challenge/{path}", self.base),
+                        "url": format!("{challenge_base}/challenge/{path}"),
                         "token": if self.scenario == Scenario::UnsafeToken { "../unsafe" } else { "token-123_ABC" },
                         "error": if failed && *kind == "http-01" {
                             json!({ "type": "urn:ietf:params:acme:error:connection", "detail": "connection refused" })
@@ -240,6 +292,17 @@ impl State {
                         }
                     })
                 }).collect();
+                if self.scenario == Scenario::InvalidThenPendingChallenge {
+                    challenges.insert(
+                        0,
+                        json!({
+                            "type": "http-01",
+                            "status": "invalid",
+                            "url": format!("{}/challenge/invalid", self.base),
+                            "token": "stale-token"
+                        }),
+                    );
+                }
                 json_response(
                     200,
                     json!({
@@ -273,7 +336,13 @@ impl State {
                 assert!(challenge.expires_at > SystemTime::now());
                 self.acknowledged = true;
                 self.events.push("acknowledge");
-                json_response(200, json!({ "status": "processing" }))
+                let mut response = json_response(200, json!({ "status": "processing" }));
+                if self.scenario == Scenario::HugeRetryAfter {
+                    response
+                        .headers_mut()
+                        .insert("retry-after", u64::MAX.to_string().parse().unwrap());
+                }
+                response
             }
             "/order/1" => {
                 assert!(payload.is_empty());
@@ -291,6 +360,18 @@ impl State {
             "/finalize/1" => {
                 assert!(self.ready, "client must wait for ready before finalizing");
                 self.events.push("finalize");
+                if self.scenario == Scenario::InvalidFinalizeOrder {
+                    return json_response(
+                        200,
+                        json!({
+                            "status": "invalid",
+                            "error": {
+                                "type": "urn:ietf:params:acme:error:caa",
+                                "detail": "CAA forbids issuance"
+                            }
+                        }),
+                    );
+                }
                 let payload: Value = serde_json::from_slice(&payload).unwrap();
                 let csr = CertificateSigningRequest::from_der(
                     &URL_SAFE_NO_PAD
@@ -344,7 +425,12 @@ impl State {
                     leaf.to_pem().unwrap(),
                     intermediate.to_pem().unwrap()
                 ));
-                json_response(200, self.order("processing"))
+                let status = if self.scenario == Scenario::SynchronousFinalize {
+                    "valid"
+                } else {
+                    "processing"
+                };
+                json_response(200, self.order(status))
             }
             "/certificate/1" => {
                 assert!(payload.is_empty());
@@ -785,6 +871,10 @@ async fn invalid_server_results_fail_and_remove_challenges() {
             Scenario::InvalidAuthorization,
             "authorization is invalid: urn:ietf:params:acme:error:connection: connection refused",
         ),
+        (
+            Scenario::InvalidFinalizeOrder,
+            "order is invalid: urn:ietf:params:acme:error:caa: CAA forbids issuance",
+        ),
         (Scenario::PendingForever, "issuance timed out"),
         (Scenario::WrongDomain, "requested DNS name"),
         (Scenario::WrongKey, "does not match the private key"),
@@ -813,6 +903,8 @@ async fn unsafe_or_unrelated_challenges_are_never_published() {
         (Scenario::UnsafeToken, "invalid characters"),
         (Scenario::WrongAuthorization, "does not match"),
         (Scenario::CrossOriginAuthorization, "different origin"),
+        (Scenario::CrossOriginOrderLocation, "different origin"),
+        (Scenario::CrossOriginChallenge, "different origin"),
     ] {
         let ca = TestCa::start(scenario).await;
         let client = ca.client().await;
@@ -941,6 +1033,96 @@ async fn registration_requires_location_header() {
     let ca = TestCa::start(Scenario::MissingLocation).await;
     let error = register(&ca.client().await).await.err().unwrap();
     assert!(error.to_string().contains("no Location header"));
+}
+
+#[tokio::test]
+async fn registration_and_restore_reject_cross_origin_account_url() {
+    let ca = TestCa::start(Scenario::CrossOriginAccountLocation).await;
+    let error = register(&ca.client().await).await.err().unwrap();
+    assert!(error.to_string().contains("different origin"), "{error}");
+
+    let ca = TestCa::start(Scenario::Success).await;
+    let client = ca.client().await;
+    let account = register(&client).await.unwrap();
+    let mut credentials = account.credentials().unwrap();
+    credentials.account_url = "https://other.example/account/1".into();
+    let error = client.restore_account(credentials).err().unwrap();
+    assert!(error.to_string().contains("different origin"), "{error}");
+}
+
+#[tokio::test]
+async fn bad_nonce_without_response_nonce_fetches_fresh_nonce() {
+    let ca = TestCa::start(Scenario::BadNonceNoHeader).await;
+    register(&ca.client().await).await.unwrap();
+    let state = ca.state.lock().unwrap();
+    assert_eq!(state.registrations, 2);
+    assert_eq!(state.nonce_count, 2);
+}
+
+#[tokio::test]
+async fn synchronous_finalize_and_immediate_ready_order_skip_extra_polls() {
+    let ca = TestCa::start(Scenario::SynchronousFinalize).await;
+    let client = ca.client().await;
+    let account = register(&client).await.unwrap();
+    client
+        .issue_certificate(&account, DOMAIN, &ca.handler(Behavior::Normal))
+        .await
+        .unwrap();
+    // 2 polls to transition from pending -> ready, and 0 polls after finalize.
+    assert_eq!(ca.state.lock().unwrap().order_polls, 2);
+
+    let ca = TestCa::start(Scenario::ImmediateReadyOrder).await;
+    let client = ca.client().await;
+    let account = register(&client).await.unwrap();
+    client
+        .issue_certificate(&account, DOMAIN, &ca.handler(Behavior::Normal))
+        .await
+        .unwrap();
+    // 0 polls before finalize, 1 poll after finalize.
+    assert_eq!(ca.state.lock().unwrap().order_polls, 1);
+}
+
+#[tokio::test]
+async fn huge_retry_after_times_out_cleanly_and_runs_cleanup() {
+    let ca = TestCa::start(Scenario::HugeRetryAfter).await;
+    let client = ca
+        .builder()
+        .issuance_timeout(Duration::from_millis(200))
+        .build()
+        .await
+        .unwrap();
+    let account = register(&client).await.unwrap();
+    let error = client
+        .issue_certificate(&account, DOMAIN, &ca.handler(Behavior::Normal))
+        .await
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("issuance timed out"), "{error}");
+    let state = ca.state.lock().unwrap();
+    assert_eq!(state.events.last(), Some(&"cleanup"));
+    assert!(state.publication.is_none());
+}
+
+#[tokio::test]
+async fn normalizes_mixed_case_domain_and_skips_invalid_challenges() {
+    let ca = TestCa::start(Scenario::InvalidThenPendingChallenge).await;
+    let client = ca.client().await;
+    let account = register(&client).await.unwrap();
+    let handler = ca.handler(Behavior::Normal);
+    tokio::spawn(async move {
+        client
+            .issue_certificate(&account, "Test.EXAMPLE", &handler)
+            .await
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    let state = ca.state.lock().unwrap();
+    assert_eq!(
+        state.events,
+        ["present", "acknowledge", "finalize", "cleanup"]
+    );
+    assert!(state.publication.is_none());
 }
 
 #[test]

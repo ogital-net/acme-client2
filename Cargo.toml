@@ -5,7 +5,6 @@ edition = "2024"
 rust-version = "1.88"
 license = "BSD-2-Clause"
 repository = "https://github.com/ogital-net/acme-client2"
-homepage = "https://github.com/ogital-net/acme-client2"
 description = "Asynchronous ACME certificate issuance with application-owned HTTP-01 challenges"
 keywords = ["acme", "tls", "certificate", "https"]
 categories = ["authentication", "network-programming"]

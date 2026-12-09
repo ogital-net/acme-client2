@@ -179,8 +179,8 @@ Use `AcmeClient::builder(directory_url)` to configure these defaults:
 | `poll_interval` | 2 seconds |
 
 Request and issuance timeouts must be positive. Polling uses the larger of the
-configured interval and the CA's `Retry-After` value in seconds. Responses are
-limited to 1 MiB.
+configured interval and the CA's `Retry-After` header (delay-seconds or
+HTTP-date), capped at the issuance timeout. Responses are limited to 1 MiB.
 
 The built-in transport verifies TLS with system root certificates. Use its
 `danger_accept_invalid_certs()` option only with a local test CA. ACME URLs
