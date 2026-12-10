@@ -5,8 +5,9 @@ account registration, orders, validation, and certificate retrieval. Your
 application publishes HTTP-01 or DNS-01 challenge responses and installs the
 certificates.
 
-Each order covers one DNS name. Both HTTP-01 and DNS-01 are supported; wildcard
-names (`*.example.com`) require DNS-01. IP addresses are not supported.
+Each order covers one or more DNS names (SANs), such as `["example.com"]` or
+`["example.com", "*.example.com"]`. Both HTTP-01 and DNS-01 are supported;
+wildcard names (`*.example.com`) require DNS-01. IP addresses are not supported.
 
 ## Setup
 
@@ -219,7 +220,7 @@ async fn issue_http(
     let account = client.restore_account(credentials)?;
 
     client
-        .issue_certificate(&account, "example.com", &Http01(handler))
+        .issue_certificate(&account, ["example.com"], &Http01(handler))
         .await
 }
 
@@ -235,7 +236,11 @@ async fn issue_wildcard_dns(
     let account = client.restore_account(credentials)?;
 
     client
-        .issue_certificate(&account, "*.example.com", &Dns01(handler))
+        .issue_certificate(
+            &account,
+            ["example.com", "*.example.com"],
+            &Dns01(handler),
+        )
         .await
 }
 ```

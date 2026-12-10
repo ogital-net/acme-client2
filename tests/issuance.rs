@@ -73,12 +73,17 @@ struct State {
     registrations: usize,
     order_polls: usize,
     ready: bool,
-    acknowledged: bool,
-    ordered_domain: String,
+    acknowledged: HashSet<usize>,
+    ordered_domains: Vec<String>,
     auth_wildcard_override: Option<bool>,
+    reverse_authorizations: bool,
+    omit_last_authorization: bool,
+    duplicate_authorization: bool,
+    fail_second_authorization: bool,
+    drop_second_san: bool,
     certificate_pem: Option<String>,
-    publication: Option<Http01Challenge>,
-    dns_publication: Option<Dns01Challenge>,
+    publications: Vec<Http01Challenge>,
+    dns_publications: Vec<Dns01Challenge>,
     events: Vec<&'static str>,
 }
 
@@ -94,9 +99,21 @@ impl State {
         } else {
             self.base.clone()
         };
+        let count = self.ordered_domains.len().max(1);
+        let mut indices: Vec<usize> = (1..=count).collect();
+        if self.reverse_authorizations {
+            indices.reverse();
+        }
+        if self.omit_last_authorization && indices.len() > 1 {
+            indices.pop();
+        }
+        let authorizations: Vec<Value> = indices
+            .into_iter()
+            .map(|id| Value::from(format!("{authorization_base}/auth/{id}")))
+            .collect();
         json!({
             "status": status,
-            "authorizations": [format!("{authorization_base}/auth/1")],
+            "authorizations": authorizations,
             "finalize": format!("{}/finalize/1", self.base),
             "certificate": if self.scenario == Scenario::MissingCertificate {
                 None
@@ -242,11 +259,14 @@ impl State {
             "/order" => {
                 let payload = parse_json(&payload);
                 let identifiers = payload["identifiers"].as_array().unwrap();
-                assert_eq!(identifiers.len(), 1);
-                assert_eq!(identifiers[0]["type"], "dns");
-                let requested = identifiers[0]["value"].as_str().unwrap();
-                assert!(requested == DOMAIN || requested == format!("*.{DOMAIN}"));
-                self.ordered_domain = requested.to_owned();
+                assert!(!identifiers.is_empty());
+                self.ordered_domains = identifiers
+                    .iter()
+                    .map(|identifier| {
+                        assert_eq!(identifier["type"], "dns");
+                        identifier["value"].as_str().unwrap().to_owned()
+                    })
+                    .collect();
                 let initial_status = if self.scenario == Scenario::ImmediateReadyOrder {
                     self.ready = true;
                     "ready"
@@ -265,52 +285,75 @@ impl State {
                 );
                 response
             }
-            "/auth/1" => {
+            path if path.starts_with("/auth/") => {
                 assert!(payload.is_empty());
+                let id: usize = path.strip_prefix("/auth/").unwrap().parse().unwrap();
+                let auth_index = if self.duplicate_authorization && id > 1 {
+                    0
+                } else {
+                    id - 1
+                };
+                let ordered = self.ordered_domains[auth_index].clone();
+                let (is_wildcard, base_domain) = match ordered.strip_prefix("*.") {
+                    Some(base) => (true, base.to_owned()),
+                    None => (false, ordered),
+                };
                 let status = if matches!(
                     self.scenario,
                     Scenario::AlreadyAuthorized | Scenario::ImmediateReadyOrder
                 ) {
                     "valid"
-                } else if !self.acknowledged
+                } else if !self.acknowledged.contains(&id)
                     || matches!(
                         self.scenario,
                         Scenario::PendingForever | Scenario::HugeRetryAfter
                     )
                 {
                     "pending"
-                } else if self.scenario == Scenario::InvalidAuthorization {
+                } else if self.scenario == Scenario::InvalidAuthorization
+                    || (self.fail_second_authorization && id == 2)
+                {
                     "invalid"
                 } else {
                     "valid"
                 };
                 let failed = status == "invalid";
-                let is_wildcard = self.ordered_domain.starts_with("*.");
                 let auth_wildcard = self.auth_wildcard_override.unwrap_or(is_wildcard);
-                let mut challenges: Vec<_> = self.challenge_types.iter().map(|kind| {
-                    let path = match *kind {
-                        "http-01" => "1",
-                        "dns-01" => "dns",
-                        _ => "unsupported",
-                    };
-                    let challenge_base = if self.scenario == Scenario::CrossOriginChallenge
-                        && matches!(*kind, "http-01" | "dns-01")
-                    {
-                        self.alternate_base()
-                    } else {
-                        self.base.clone()
-                    };
-                    json!({
-                        "type": *kind,
-                        "url": format!("{challenge_base}/challenge/{path}"),
-                        "token": if self.scenario == Scenario::UnsafeToken { "../unsafe" } else { "token-123_ABC" },
-                        "error": if failed && matches!(*kind, "http-01" | "dns-01") {
-                            json!({ "type": "urn:ietf:params:acme:error:connection", "detail": "connection refused" })
+                let token = if self.scenario == Scenario::UnsafeToken {
+                    "../unsafe".to_owned()
+                } else if id == 1 {
+                    "token-123_ABC".to_owned()
+                } else {
+                    format!("token-123_ABC-{id}")
+                };
+                let mut challenges: Vec<_> = self
+                    .challenge_types
+                    .iter()
+                    .map(|kind| {
+                        let challenge_path = match *kind {
+                            "http-01" => format!("http/{id}"),
+                            "dns-01" => format!("dns/{id}"),
+                            _ => "unsupported".to_owned(),
+                        };
+                        let challenge_base = if self.scenario == Scenario::CrossOriginChallenge
+                            && matches!(*kind, "http-01" | "dns-01")
+                        {
+                            self.alternate_base()
                         } else {
-                            json!(null)
-                        }
+                            self.base.clone()
+                        };
+                        json!({
+                            "type": *kind,
+                            "url": format!("{challenge_base}/challenge/{challenge_path}"),
+                            "token": token.as_str(),
+                            "error": if failed && matches!(*kind, "http-01" | "dns-01") {
+                                json!({ "type": "urn:ietf:params:acme:error:connection", "detail": "connection refused" })
+                            } else {
+                                json!(null)
+                            }
+                        })
                     })
-                }).collect();
+                    .collect();
                 if self.scenario == Scenario::InvalidThenPendingChallenge {
                     challenges.insert(
                         0,
@@ -322,36 +365,53 @@ impl State {
                         }),
                     );
                 }
+                let identifier_value = if self.scenario == Scenario::WrongAuthorization {
+                    "other.example"
+                } else {
+                    base_domain.as_str()
+                };
                 json_response(
                     200,
                     json!({
                         "status": status,
-                        "identifier": { "type": "dns", "value": if self.scenario == Scenario::WrongAuthorization { "other.example" } else { DOMAIN } },
+                        "identifier": { "type": "dns", "value": identifier_value },
                         "wildcard": auth_wildcard,
                         "challenges": challenges
                     }),
                 )
             }
-            "/challenge/1" => {
+            path if path.starts_with("/challenge/http/") => {
                 assert_eq!(parse_json(&payload), json!({}));
+                let id: usize = path
+                    .strip_prefix("/challenge/http/")
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                let expected_token = if id == 1 {
+                    "token-123_ABC".to_owned()
+                } else {
+                    format!("token-123_ABC-{id}")
+                };
+                let expected_domain = &self.ordered_domains[id - 1];
                 let challenge = self
-                    .publication
-                    .as_ref()
+                    .publications
+                    .iter()
+                    .find(|c| c.token == expected_token)
                     .expect("challenge must be published before acknowledgement");
                 assert_eq!(
                     challenge.path(),
-                    "/.well-known/acme-challenge/token-123_ABC"
+                    format!("/.well-known/acme-challenge/{expected_token}")
                 );
-                assert_eq!(challenge.domain, DOMAIN);
+                assert_eq!(&challenge.domain, expected_domain);
                 assert_eq!(
                     challenge.key_authorization,
                     format!(
-                        "token-123_ABC.{}",
+                        "{expected_token}.{}",
                         self.account_jwk.as_ref().unwrap().thumbprint().unwrap()
                     )
                 );
                 assert!(challenge.expires_at > SystemTime::now());
-                self.acknowledged = true;
+                self.acknowledged.insert(id);
                 self.events.push("acknowledge");
                 let mut response = json_response(200, json!({ "status": "processing" }));
                 if self.scenario == Scenario::HugeRetryAfter {
@@ -361,18 +421,37 @@ impl State {
                 }
                 response
             }
-            "/challenge/dns" => {
+            path if path.starts_with("/challenge/dns/") => {
                 assert_eq!(parse_json(&payload), json!({}));
+                let id: usize = path
+                    .strip_prefix("/challenge/dns/")
+                    .unwrap()
+                    .parse()
+                    .unwrap();
+                let expected_token = if id == 1 {
+                    "token-123_ABC".to_owned()
+                } else {
+                    format!("token-123_ABC-{id}")
+                };
+                let ordered = &self.ordered_domains[id - 1];
+                let (expected_wildcard, expected_base) = match ordered.strip_prefix("*.") {
+                    Some(base) => (true, base),
+                    None => (false, ordered.as_str()),
+                };
                 let challenge = self
-                    .dns_publication
-                    .as_ref()
+                    .dns_publications
+                    .iter()
+                    .find(|c| c.token == expected_token)
                     .expect("DNS-01 challenge must be published before acknowledgement");
-                assert_eq!(challenge.domain, DOMAIN);
-                assert_eq!(challenge.wildcard, self.ordered_domain.starts_with("*."));
-                assert_eq!(challenge.token, "token-123_ABC");
-                assert_eq!(challenge.record_name(), format!("_acme-challenge.{DOMAIN}"));
+                assert_eq!(challenge.domain, expected_base);
+                assert_eq!(challenge.wildcard, expected_wildcard);
+                assert_eq!(challenge.token, expected_token);
+                assert_eq!(
+                    challenge.record_name(),
+                    format!("_acme-challenge.{expected_base}")
+                );
                 let key_auth = format!(
-                    "token-123_ABC.{}",
+                    "{expected_token}.{}",
                     self.account_jwk.as_ref().unwrap().thumbprint().unwrap()
                 );
                 let mut expected_digest = [0u8; 32];
@@ -390,7 +469,7 @@ impl State {
                     URL_SAFE_NO_PAD.encode_to_string(expected_digest)
                 );
                 assert!(challenge.expires_at > SystemTime::now());
-                self.acknowledged = true;
+                self.acknowledged.insert(id);
                 self.events.push("acknowledge");
                 json_response(200, json!({ "status": "processing" }))
             }
@@ -429,16 +508,18 @@ impl State {
                         .unwrap(),
                 )
                 .unwrap();
-                assert_eq!(
-                    csr.subject_alt_names().unwrap(),
-                    vec![SubjectAltName::Dns(
-                        DnsName::new(self.ordered_domain.clone()).unwrap()
-                    )]
-                );
-                let domain = if self.scenario == Scenario::WrongDomain {
-                    "wrong.example".to_owned()
+                let expected_sans: Vec<_> = self
+                    .ordered_domains
+                    .iter()
+                    .map(|domain| SubjectAltName::Dns(DnsName::new(domain.clone()).unwrap()))
+                    .collect();
+                assert_eq!(csr.subject_alt_names().unwrap(), expected_sans);
+                let cert_domains = if self.scenario == Scenario::WrongDomain {
+                    vec!["wrong.example".to_owned()]
+                } else if self.drop_second_san && self.ordered_domains.len() > 1 {
+                    vec![self.ordered_domains[0].clone()]
                 } else {
-                    self.ordered_domain.clone()
+                    self.ordered_domains.clone()
                 };
                 let now = SystemTime::now();
                 let hour = Duration::from_secs(3600);
@@ -452,14 +533,17 @@ impl State {
                 } else {
                     csr.public_key().unwrap()
                 };
-                let leaf = Certificate::builder(
-                    name(&domain),
+                let mut leaf_builder = Certificate::builder(
+                    name(&cert_domains[0]),
                     Validity::new(start, end).unwrap(),
                     CertificateProfile::Server,
-                )
-                .dns_name(DnsName::new(domain).unwrap())
-                .signed_by(&key, &self.issuer, &self.issuer_key)
-                .unwrap();
+                );
+                for domain in cert_domains {
+                    leaf_builder = leaf_builder.dns_name(DnsName::new(domain).unwrap());
+                }
+                let leaf = leaf_builder
+                    .signed_by(&key, &self.issuer, &self.issuer_key)
+                    .unwrap();
                 let intermediate = if self.scenario == Scenario::UnrelatedChain {
                     let other_key = PrivateKey::generate_p256().unwrap();
                     Certificate::builder(
@@ -576,12 +660,17 @@ impl TestCa {
             registrations: 0,
             order_polls: 0,
             ready: false,
-            acknowledged: false,
-            ordered_domain: DOMAIN.to_owned(),
+            acknowledged: HashSet::new(),
+            ordered_domains: vec![DOMAIN.to_owned()],
             auth_wildcard_override: None,
+            reverse_authorizations: false,
+            omit_last_authorization: false,
+            duplicate_authorization: false,
+            fail_second_authorization: false,
+            drop_second_san: false,
             certificate_pem: None,
-            publication: None,
-            dns_publication: None,
+            publications: Vec::new(),
+            dns_publications: Vec::new(),
             events: Vec::new(),
         }));
         let server_state = state.clone();
@@ -668,7 +757,7 @@ impl Http01Handler for Handler {
         {
             let mut state = self.state.lock().unwrap();
             state.events.push("present");
-            state.publication = Some(challenge.clone());
+            state.publications.push(challenge.clone());
         }
         match self.behavior {
             Behavior::FailPresent => Err(std::io::Error::other("publication failed").into()),
@@ -680,8 +769,12 @@ impl Http01Handler for Handler {
     async fn cleanup(&self, challenge: &Http01Challenge) -> Result<(), Error> {
         {
             let mut state = self.state.lock().unwrap();
-            assert_eq!(state.publication.as_ref().unwrap().token, challenge.token);
-            state.publication = None;
+            let pos = state
+                .publications
+                .iter()
+                .position(|item| item.token == challenge.token)
+                .expect("HTTP-01 cleanup must match a published challenge");
+            state.publications.remove(pos);
             state.events.push("cleanup");
         }
         match self.behavior {
@@ -697,7 +790,7 @@ impl Dns01Handler for Handler {
         {
             let mut state = self.state.lock().unwrap();
             state.events.push("present-dns");
-            state.dns_publication = Some(challenge.clone());
+            state.dns_publications.push(challenge.clone());
         }
         match self.behavior {
             Behavior::FailPresent => Err(std::io::Error::other("dns publication failed").into()),
@@ -709,10 +802,14 @@ impl Dns01Handler for Handler {
     async fn cleanup(&self, challenge: &Dns01Challenge) -> Result<(), Error> {
         {
             let mut state = self.state.lock().unwrap();
-            let published = state.dns_publication.as_ref().unwrap();
-            assert_eq!(published.token, challenge.token);
-            assert_eq!(published.txt_value, challenge.txt_value);
-            state.dns_publication = None;
+            let pos = state
+                .dns_publications
+                .iter()
+                .position(|item| {
+                    item.token == challenge.token && item.txt_value == challenge.txt_value
+                })
+                .expect("DNS-01 cleanup must match a published challenge");
+            state.dns_publications.remove(pos);
             state.events.push("cleanup-dns");
         }
         match self.behavior {
@@ -778,7 +875,7 @@ async fn issues_certificate_using_a_shared_hyper_client() {
     let account = register(&client).await.unwrap();
     let cloned_client = client.clone();
     cloned_client
-        .issue_certificate(&account, DOMAIN, &ca.handler(Behavior::Normal))
+        .issue_certificate(&account, [DOMAIN], &ca.handler(Behavior::Normal))
         .await
         .unwrap();
     assert_eq!(ca.state.lock().unwrap().events.last(), Some(&"cleanup"));
@@ -808,7 +905,7 @@ async fn method_aware_handler_selects_supported_challenges_and_cleans_up() {
             http: ca.handler(behavior),
             accept_http01: true,
         };
-        let result = client.issue_certificate(&account, DOMAIN, &handler).await;
+        let result = client.issue_certificate(&account, [DOMAIN], &handler).await;
         match error_message {
             Some(message) => assert!(result.err().unwrap().to_string().contains(message)),
             None => {
@@ -818,7 +915,7 @@ async fn method_aware_handler_selects_supported_challenges_and_cleans_up() {
         let state = ca.state.lock().unwrap();
         assert_eq!(state.events.first(), Some(&"present"));
         assert_eq!(state.events.last(), Some(&"cleanup"));
-        assert!(state.publication.is_none());
+        assert!(state.publications.is_empty());
     }
 }
 
@@ -838,7 +935,7 @@ async fn unsupported_challenges_fail_before_publication_or_acknowledgement() {
             accept_http01,
         };
         let error = client
-            .issue_certificate(&account, DOMAIN, &handler)
+            .issue_certificate(&account, [DOMAIN], &handler)
             .await
             .err()
             .unwrap();
@@ -848,8 +945,8 @@ async fn unsupported_challenges_fail_before_publication_or_acknowledgement() {
         );
         let state = ca.state.lock().unwrap();
         assert!(state.events.is_empty());
-        assert!(!state.acknowledged);
-        assert!(state.publication.is_none());
+        assert!(state.acknowledged.is_empty());
+        assert!(state.publications.is_empty());
     }
 }
 
@@ -893,7 +990,7 @@ async fn issues_certificate_with_restored_credentials_and_cleans_up() {
         .unwrap();
     assert_eq!(restored.url(), account.url());
     let certificate = client
-        .issue_certificate(&restored, DOMAIN, &ca.handler(Behavior::Normal))
+        .issue_certificate(&restored, [DOMAIN], &ca.handler(Behavior::Normal))
         .await
         .unwrap();
     let chain = Certificate::from_pem_chain(&certificate.certificate_pem).unwrap();
@@ -915,7 +1012,7 @@ async fn issues_certificate_with_restored_credentials_and_cleans_up() {
         state.events,
         ["present", "acknowledge", "finalize", "cleanup"]
     );
-    assert!(state.publication.is_none());
+    assert!(state.publications.is_empty());
     assert_eq!(state.nonce_count, 1, "response nonces should be reused");
 }
 
@@ -925,7 +1022,7 @@ async fn accepts_certificates_with_slightly_future_not_before() {
     let client = ca.client().await;
     let account = register(&client).await.unwrap();
     client
-        .issue_certificate(&account, DOMAIN, &ca.handler(Behavior::Normal))
+        .issue_certificate(&account, [DOMAIN], &ca.handler(Behavior::Normal))
         .await
         .unwrap();
 }
@@ -990,14 +1087,14 @@ async fn invalid_server_results_fail_and_remove_challenges() {
         let client = ca.client().await;
         let account = register(&client).await.unwrap();
         let error = client
-            .issue_certificate(&account, DOMAIN, &ca.handler(Behavior::Normal))
+            .issue_certificate(&account, [DOMAIN], &ca.handler(Behavior::Normal))
             .await
             .err()
             .unwrap();
         assert!(error.to_string().contains(message), "{error}");
         let state = ca.state.lock().unwrap();
         assert_eq!(state.events.last(), Some(&"cleanup"));
-        assert!(state.publication.is_none());
+        assert!(state.publications.is_empty());
     }
 }
 
@@ -1014,7 +1111,7 @@ async fn unsafe_or_unrelated_challenges_are_never_published() {
         let client = ca.client().await;
         let account = register(&client).await.unwrap();
         let error = client
-            .issue_certificate(&account, DOMAIN, &ca.handler(Behavior::Normal))
+            .issue_certificate(&account, [DOMAIN], &ca.handler(Behavior::Normal))
             .await
             .err()
             .unwrap();
@@ -1034,7 +1131,7 @@ async fn cross_origin_urls_can_be_explicitly_allowed() {
         .unwrap();
     let account = register(&client).await.unwrap();
     client
-        .issue_certificate(&account, DOMAIN, &ca.handler(Behavior::Normal))
+        .issue_certificate(&account, [DOMAIN], &ca.handler(Behavior::Normal))
         .await
         .unwrap();
 }
@@ -1045,7 +1142,7 @@ async fn already_valid_authorizations_need_no_publication() {
     let client = ca.client().await;
     let account = register(&client).await.unwrap();
     client
-        .issue_certificate(&account, DOMAIN, &ca.handler(Behavior::Normal))
+        .issue_certificate(&account, [DOMAIN], &ca.handler(Behavior::Normal))
         .await
         .unwrap();
     assert_eq!(ca.state.lock().unwrap().events, ["finalize"]);
@@ -1061,7 +1158,7 @@ async fn partial_publication_and_issuance_timeout_both_clean_up() {
         let client = ca.client().await;
         let account = register(&client).await.unwrap();
         let error = client
-            .issue_certificate(&account, DOMAIN, &ca.handler(behavior))
+            .issue_certificate(&account, [DOMAIN], &ca.handler(behavior))
             .await
             .err()
             .unwrap();
@@ -1089,7 +1186,7 @@ async fn cleanup_errors_are_bounded_and_do_not_mask_issuance_errors() {
         let client = ca.client().await;
         let account = register(&client).await.unwrap();
         let error = client
-            .issue_certificate(&account, DOMAIN, &ca.handler(behavior))
+            .issue_certificate(&account, [DOMAIN], &ca.handler(behavior))
             .await
             .err()
             .unwrap();
@@ -1110,14 +1207,21 @@ async fn rejects_cross_directory_accounts_and_wildcards_before_ordering() {
         other
             .client()
             .await
-            .issue_certificate(&account, DOMAIN, &ca.handler(Behavior::Normal))
+            .issue_certificate(&account, [DOMAIN], &ca.handler(Behavior::Normal))
+            .await
+            .is_err()
+    );
+    let empty: [&str; 0] = [];
+    assert!(
+        client
+            .issue_certificate(&account, empty, &ca.handler(Behavior::Normal))
             .await
             .is_err()
     );
     for name in ["*.test.example", "*", "127.0.0.1", "::1"] {
         assert!(
             client
-                .issue_certificate(&account, name, &ca.handler(Behavior::Normal))
+                .issue_certificate(&account, [name], &ca.handler(Behavior::Normal))
                 .await
                 .is_err()
         );
@@ -1169,7 +1273,7 @@ async fn synchronous_finalize_and_immediate_ready_order_skip_extra_polls() {
     let client = ca.client().await;
     let account = register(&client).await.unwrap();
     client
-        .issue_certificate(&account, DOMAIN, &ca.handler(Behavior::Normal))
+        .issue_certificate(&account, [DOMAIN], &ca.handler(Behavior::Normal))
         .await
         .unwrap();
     // 2 polls to transition from pending -> ready, and 0 polls after finalize.
@@ -1179,7 +1283,7 @@ async fn synchronous_finalize_and_immediate_ready_order_skip_extra_polls() {
     let client = ca.client().await;
     let account = register(&client).await.unwrap();
     client
-        .issue_certificate(&account, DOMAIN, &ca.handler(Behavior::Normal))
+        .issue_certificate(&account, [DOMAIN], &ca.handler(Behavior::Normal))
         .await
         .unwrap();
     // 0 polls before finalize, 1 poll after finalize.
@@ -1197,14 +1301,14 @@ async fn huge_retry_after_times_out_cleanly_and_runs_cleanup() {
         .unwrap();
     let account = register(&client).await.unwrap();
     let error = client
-        .issue_certificate(&account, DOMAIN, &ca.handler(Behavior::Normal))
+        .issue_certificate(&account, [DOMAIN], &ca.handler(Behavior::Normal))
         .await
         .err()
         .unwrap();
     assert!(error.to_string().contains("issuance timed out"), "{error}");
     let state = ca.state.lock().unwrap();
     assert_eq!(state.events.last(), Some(&"cleanup"));
-    assert!(state.publication.is_none());
+    assert!(state.publications.is_empty());
 }
 
 #[tokio::test]
@@ -1215,7 +1319,7 @@ async fn normalizes_mixed_case_domain_and_skips_invalid_challenges() {
     let handler = ca.handler(Behavior::Normal);
     tokio::spawn(async move {
         client
-            .issue_certificate(&account, "Test.EXAMPLE", &handler)
+            .issue_certificate(&account, ["Test.EXAMPLE"], &handler)
             .await
     })
     .await
@@ -1226,7 +1330,7 @@ async fn normalizes_mixed_case_domain_and_skips_invalid_challenges() {
         state.events,
         ["present", "acknowledge", "finalize", "cleanup"]
     );
-    assert!(state.publication.is_none());
+    assert!(state.publications.is_empty());
 }
 
 #[tokio::test]
@@ -1273,7 +1377,7 @@ async fn supports_p384_account_and_certificate_keys_independently() {
             .restore_account(account.credentials().unwrap())
             .unwrap();
         let issued = client
-            .issue_certificate(&restored, DOMAIN, &ca.handler(Behavior::Normal))
+            .issue_certificate(&restored, [DOMAIN], &ca.handler(Behavior::Normal))
             .await
             .unwrap();
         let cert_key = PrivateKey::from_pkcs8_pem(&issued.private_key_pem).unwrap();
@@ -1296,7 +1400,7 @@ async fn dns01_handler_issues_standard_and_wildcard_certificates() {
         let account = register(&client).await.unwrap();
         let raw = ca.raw_handler(Behavior::Normal);
         let issued = client
-            .issue_certificate(&account, requested, &Dns01(&raw))
+            .issue_certificate(&account, [requested], &Dns01(&raw))
             .await
             .unwrap();
         let chain = Certificate::from_pem_chain(&issued.certificate_pem).unwrap();
@@ -1311,8 +1415,8 @@ async fn dns01_handler_issues_standard_and_wildcard_certificates() {
             state.events,
             ["present-dns", "acknowledge", "finalize", "cleanup-dns"]
         );
-        assert!(state.publication.is_none());
-        assert!(state.dns_publication.is_none());
+        assert!(state.publications.is_empty());
+        assert!(state.dns_publications.is_empty());
     }
 }
 
@@ -1340,7 +1444,7 @@ async fn dns01_cleans_up_on_failure_and_timeout() {
         let client = ca.client().await;
         let account = register(&client).await.unwrap();
         let error = client
-            .issue_certificate(&account, "*.test.example", &ca.dns_handler(behavior))
+            .issue_certificate(&account, ["*.test.example"], &ca.dns_handler(behavior))
             .await
             .err()
             .unwrap();
@@ -1348,7 +1452,7 @@ async fn dns01_cleans_up_on_failure_and_timeout() {
         let state = ca.state.lock().unwrap();
         assert_eq!(state.events.first(), Some(&"present-dns"));
         assert_eq!(state.events.last(), Some(&"cleanup-dns"));
-        assert!(state.dns_publication.is_none());
+        assert!(state.dns_publications.is_empty());
     }
 }
 
@@ -1367,7 +1471,7 @@ async fn wildcard_validation_rejects_malformed_names_and_mismatched_authorizatio
     ] {
         assert!(
             client
-                .issue_certificate(&account, bad, &ca.dns_handler(Behavior::Normal))
+                .issue_certificate(&account, [bad], &ca.dns_handler(Behavior::Normal))
                 .await
                 .is_err(),
             "expected error for {bad}"
@@ -1387,7 +1491,7 @@ async fn wildcard_validation_rejects_malformed_names_and_mismatched_authorizatio
     let error = client
         .issue_certificate(
             &account,
-            "*.test.example",
+            ["*.test.example"],
             &ca.dns_handler(Behavior::Normal),
         )
         .await
@@ -1424,7 +1528,7 @@ async fn wildcard_validation_rejects_malformed_names_and_mismatched_authorizatio
     let error = client
         .issue_certificate(
             &account,
-            "*.test.example",
+            ["*.test.example"],
             &BothHandler(ca.raw_handler(Behavior::Normal)),
         )
         .await
@@ -1446,7 +1550,7 @@ async fn same_handler_type_can_implement_both_http01_and_dns01() {
     let shared = Arc::new(ca.raw_handler(Behavior::Normal));
 
     client
-        .issue_certificate(&account, DOMAIN, &Http01(shared.clone()))
+        .issue_certificate(&account, [DOMAIN], &Http01(shared.clone()))
         .await
         .unwrap();
     assert_eq!(
@@ -1461,7 +1565,7 @@ async fn same_handler_type_can_implement_both_http01_and_dns01() {
     let shared = Arc::new(ca_dns.raw_handler(Behavior::Normal));
     tokio::spawn(async move {
         client
-            .issue_certificate(&account, "*.test.example", &Dns01(shared))
+            .issue_certificate(&account, ["*.test.example"], &Dns01(shared))
             .await
     })
     .await
@@ -1471,6 +1575,161 @@ async fn same_handler_type_can_implement_both_http01_and_dns01() {
         ca_dns.state.lock().unwrap().events,
         ["present-dns", "acknowledge", "finalize", "cleanup-dns"]
     );
+}
+
+#[tokio::test]
+async fn multi_san_order_supports_apex_and_wildcard_and_out_of_order_authorizations() {
+    for reverse_authorizations in [false, true] {
+        let ca = TestCa::start(Scenario::Success).await;
+        {
+            let mut state = ca.state.lock().unwrap();
+            state.challenge_types = vec!["http-01", "dns-01"];
+            state.reverse_authorizations = reverse_authorizations;
+        }
+        let client = ca.client().await;
+        let account = register(&client).await.unwrap();
+        let issued = client
+            .issue_certificate(
+                &account,
+                [DOMAIN, "*.test.example", "TEST.EXAMPLE"],
+                &ca.dns_handler(Behavior::Normal),
+            )
+            .await
+            .unwrap();
+        let chain = Certificate::from_pem_chain(&issued.certificate_pem).unwrap();
+        assert_eq!(
+            chain[0].subject_alt_names().unwrap(),
+            vec![
+                SubjectAltName::Dns(DnsName::new(DOMAIN).unwrap()),
+                SubjectAltName::Dns(DnsName::new("*.test.example").unwrap()),
+            ]
+        );
+        let state = ca.state.lock().unwrap();
+        assert_eq!(
+            state.events,
+            [
+                "present-dns",
+                "acknowledge",
+                "present-dns",
+                "acknowledge",
+                "finalize",
+                "cleanup-dns",
+                "cleanup-dns",
+            ]
+        );
+        assert!(state.dns_publications.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn multi_san_order_validates_authorizations_sans_and_cleans_up_all_challenges() {
+    // Missing authorization from CA fails before presenting any challenge.
+    let ca = TestCa::start(Scenario::Success).await;
+    {
+        let mut state = ca.state.lock().unwrap();
+        state.challenge_types = vec!["dns-01"];
+        state.omit_last_authorization = true;
+    }
+    let client = ca.client().await;
+    let account = register(&client).await.unwrap();
+    let error = client
+        .issue_certificate(
+            &account,
+            [DOMAIN, "*.test.example"],
+            &ca.dns_handler(Behavior::Normal),
+        )
+        .await
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("authorization count"), "{error}");
+    assert!(ca.state.lock().unwrap().events.is_empty());
+
+    // Duplicate authorization from CA fails and cleans up the already-presented first challenge.
+    let ca = TestCa::start(Scenario::Success).await;
+    {
+        let mut state = ca.state.lock().unwrap();
+        state.challenge_types = vec!["dns-01"];
+        state.duplicate_authorization = true;
+    }
+    let client = ca.client().await;
+    let account = register(&client).await.unwrap();
+    let error = client
+        .issue_certificate(
+            &account,
+            [DOMAIN, "*.test.example"],
+            &ca.dns_handler(Behavior::Normal),
+        )
+        .await
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("does not match"), "{error}");
+    {
+        let state = ca.state.lock().unwrap();
+        assert_eq!(state.events, ["present-dns", "acknowledge", "cleanup-dns"]);
+        assert!(state.dns_publications.is_empty());
+    }
+
+    // Failure on second authorization cleans up both presented challenges.
+    let ca = TestCa::start(Scenario::Success).await;
+    {
+        let mut state = ca.state.lock().unwrap();
+        state.challenge_types = vec!["dns-01"];
+        state.fail_second_authorization = true;
+    }
+    let client = ca.client().await;
+    let account = register(&client).await.unwrap();
+    let error = client
+        .issue_certificate(
+            &account,
+            [DOMAIN, "*.test.example"],
+            &ca.dns_handler(Behavior::Normal),
+        )
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        error.to_string().contains("authorization is invalid"),
+        "{error}"
+    );
+    {
+        let state = ca.state.lock().unwrap();
+        assert_eq!(
+            state.events,
+            [
+                "present-dns",
+                "acknowledge",
+                "present-dns",
+                "acknowledge",
+                "cleanup-dns",
+                "cleanup-dns",
+            ]
+        );
+        assert!(state.dns_publications.is_empty());
+    }
+
+    // Issued certificate missing one of the requested SANs is rejected and cleaned up.
+    let ca = TestCa::start(Scenario::Success).await;
+    {
+        let mut state = ca.state.lock().unwrap();
+        state.challenge_types = vec!["dns-01"];
+        state.drop_second_san = true;
+    }
+    let client = ca.client().await;
+    let account = register(&client).await.unwrap();
+    let error = client
+        .issue_certificate(
+            &account,
+            [DOMAIN, "*.test.example"],
+            &ca.dns_handler(Behavior::Normal),
+        )
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        error.to_string().contains("all requested DNS names"),
+        "{error}"
+    );
+    assert!(ca.state.lock().unwrap().dns_publications.is_empty());
 }
 
 #[test]

@@ -159,7 +159,7 @@ async fn pebble_http01_issuance() {
     let account = client.restore_account(credentials).unwrap();
     assert_eq!(account.url(), account_url);
     let issued = client
-        .issue_certificate(&account, DOMAIN, &Http01(&handler))
+        .issue_certificate(&account, [DOMAIN], &Http01(&handler))
         .await
         .unwrap();
 
@@ -340,32 +340,36 @@ async fn pebble_dns01_issuance() {
     .unwrap();
     let verifier = CertificateVerifier::new([root]);
 
-    for (requested, verify_host) in [
-        ("example.test", "example.test"),
-        ("*.example.test", "app.example.test"),
-    ] {
-        let issued = client
-            .issue_certificate(&account, requested, &Dns01(&handler))
-            .await
-            .unwrap();
-        let chain = Certificate::from_pem_chain(&issued.certificate_pem).unwrap();
-        assert!(chain.len() >= 2);
-        let leaf = &chain[0];
-        assert_eq!(
-            leaf.subject_alt_names().unwrap(),
-            vec![SubjectAltName::Dns(DnsName::new(requested).unwrap())]
-        );
-        let key = PrivateKey::from_pkcs8_pem(&issued.private_key_pem).unwrap();
-        assert_eq!(key.algorithm(), SignatureAlgorithm::EcdsaP384Sha384);
-        assert_eq!(leaf.public_key().unwrap(), key.public_key().unwrap());
+    let issued = client
+        .issue_certificate(
+            &account,
+            ["example.test", "*.example.test"],
+            &Dns01(&handler),
+        )
+        .await
+        .unwrap();
+    let chain = Certificate::from_pem_chain(&issued.certificate_pem).unwrap();
+    assert!(chain.len() >= 2);
+    let leaf = &chain[0];
+    let sans = leaf.subject_alt_names().unwrap();
+    assert_eq!(sans.len(), 2);
+    for expected in ["example.test", "*.example.test"] {
+        assert!(sans.contains(&SubjectAltName::Dns(DnsName::new(expected).unwrap())));
+    }
+    let key = PrivateKey::from_pkcs8_pem(&issued.private_key_pem).unwrap();
+    assert_eq!(key.algorithm(), SignatureAlgorithm::EcdsaP384Sha384);
+    assert_eq!(leaf.public_key().unwrap(), key.public_key().unwrap());
+    let now = SystemTime::now();
+    for verify_host in ["example.test", "app.example.test"] {
         let verification = VerificationOptions::new(VerificationPurpose::TlsServer)
             .subject(SubjectAltName::Dns(DnsName::new(verify_host).unwrap()))
-            .at_time(SystemTime::now());
+            .at_time(now);
         verifier.verify(leaf, &chain[1..], &verification).unwrap();
     }
 
     let state = handler.state.lock().unwrap();
     assert_eq!(state.presentations, 2);
     assert_eq!(state.cleanups, 2);
-    assert_eq!(state.wildcards, [false, true]);
+    assert!(state.wildcards.contains(&false));
+    assert!(state.wildcards.contains(&true));
 }

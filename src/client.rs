@@ -1,6 +1,7 @@
 #[cfg(not(feature = "default-transport"))]
 use std::convert::Infallible as DefaultTransport;
 use std::{
+    collections::HashSet,
     fmt,
     net::IpAddr,
     sync::{Arc, Mutex, PoisonError},
@@ -25,7 +26,7 @@ use jose4rs::{
     jws::{AlgorithmIdentifier, JsonWebSignature},
     jwx::JsonWebStructure,
 };
-use simd_json::{BorrowedValue, StaticNode, json, prelude::*};
+use simd_json::{BorrowedValue, OwnedValue, StaticNode, json, prelude::*};
 #[cfg(feature = "default-transport")]
 use tokio_aws_lc::{ClientConfig, TlsConnector, hyper::HttpsConnector};
 
@@ -671,7 +672,12 @@ impl<T: HttpTransport> AcmeClient<T> {
         })
     }
 
-    /// Issue a certificate for one DNS name using a supported challenge method.
+    /// Issue a certificate for one or more DNS names using a supported
+    /// challenge method.
+    ///
+    /// Pass any iterable of DNS names, such as `["example.com"]` or
+    /// `["example.com", "*.example.com"]`. Names are normalized to ASCII
+    /// lowercase and deduplicated while preserving order.
     ///
     /// Supports HTTP-01 and DNS-01. The handler advertises supported methods
     /// through [`ChallengeHandler::supports`]; wrap [`crate::Http01Handler`] or
@@ -681,11 +687,11 @@ impl<T: HttpTransport> AcmeClient<T> {
     /// Wildcard DNS names (such as `*.example.com`) require a handler that
     /// supports [`ChallengeType::Dns01`]. IP addresses are not supported.
     ///
-    /// The returned leaf is checked for its DNS name, public key, and expiry, and
-    /// each certificate in the chain must be signed by the next one. `notBefore`
-    /// is not checked, so modest clock skew does not discard a fresh certificate.
-    /// A fresh certificate key is generated for every order. Account keys are
-    /// never reused as certificate keys.
+    /// The returned leaf is checked for every requested DNS name, its public
+    /// key, and expiry, and each certificate in the chain must be signed by the
+    /// next one. `notBefore` is not checked, so modest clock skew does not
+    /// discard a fresh certificate. A fresh certificate key is generated for
+    /// every order. Account keys are never reused as certificate keys.
     ///
     /// Polling continues until the issuance timeout, using the larger of the
     /// configured poll interval and the CA's `Retry-After` header (delay-seconds
@@ -699,46 +705,36 @@ impl<T: HttpTransport> AcmeClient<T> {
     ///
     /// # Errors
     ///
-    /// Returns an error for invalid or IP address names, wildcard names without
-    /// DNS-01 support, accounts from another directory, unsupported challenges,
-    /// failed authorization or finalization, CA URLs on a different origin than
-    /// the directory, invalid certificates, cryptographic or HTTP failures, and
-    /// timeouts. Handler publication and cleanup errors are also returned.
+    /// Returns an error for an empty domain list, invalid or IP address names,
+    /// wildcard names without DNS-01 support, accounts from another directory,
+    /// unsupported challenges, failed authorization or finalization, CA URLs on
+    /// a different origin than the directory, invalid certificates,
+    /// cryptographic or HTTP failures, and timeouts. Handler publication and
+    /// cleanup errors are also returned.
     ///
     /// # Panics
     ///
     /// May panic when polled outside a Tokio runtime with I/O and time enabled.
     /// Panics in caller-provided handlers are not caught and can prevent cleanup.
-    pub async fn issue_certificate(
+    pub async fn issue_certificate<I, S>(
         &self,
         account: &Account,
-        domain: &str,
+        domains: I,
         handler: &(impl ChallengeHandler + ?Sized),
-    ) -> Result<IssuedCertificate, Error> {
+    ) -> Result<IssuedCertificate, Error>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
         if account.directory_url != self.directory_url {
             return Err(invalid_data(
                 "ACME account belongs to a different directory",
             ));
         }
-        if domain.parse::<IpAddr>().is_ok() {
-            return Err(invalid_data("IP address identifiers are not supported"));
-        }
-        let normalized = domain.to_ascii_lowercase();
-        let (is_wildcard, base_domain) = match normalized.strip_prefix("*.") {
-            Some(base) if !base.is_empty() => (true, base),
-            Some(_) => return Err(invalid_data("wildcard DNS name must have a base domain")),
-            None => (false, normalized.as_str()),
-        };
-        if base_domain.parse::<IpAddr>().is_ok() {
-            return Err(invalid_data("IP address identifiers are not supported"));
-        }
-        if base_domain.split('.').any(|label| label == "*") {
-            return Err(invalid_data(
-                "wildcard DNS names must have a single leading '*' label",
-            ));
-        }
-        let dns_name = DnsName::new(normalized)?;
-        if is_wildcard && !handler.supports(ChallengeType::Dns01) {
+        let domains = parse_requested_domains(domains)?;
+        if domains.iter().any(|domain| domain.is_wildcard)
+            && !handler.supports(ChallengeType::Dns01)
+        {
             return Err(invalid_data(
                 "wildcard certificates require a DNS-01 challenge handler",
             ));
@@ -749,7 +745,7 @@ impl<T: HttpTransport> AcmeClient<T> {
             .ok_or_else(|| invalid_data("ACME issuance timeout is too large"))?;
         let result = tokio::time::timeout(
             self.options.issuance_timeout,
-            self.issue_inner(account, dns_name, handler, expires_at, &mut presented),
+            self.issue_inner(account, &domains, handler, expires_at, &mut presented),
         )
         .await
         .map_err(|_| invalid_data("ACME certificate issuance timed out"))
@@ -775,24 +771,20 @@ impl<T: HttpTransport> AcmeClient<T> {
     async fn issue_inner(
         &self,
         account: &Account,
-        dns_name: DnsName,
+        domains: &[RequestedDomain],
         handler: &(impl ChallengeHandler + ?Sized),
         expires_at: SystemTime,
         presented: &mut Vec<PresentedChallenge>,
     ) -> Result<IssuedCertificate, Error> {
-        let (is_wildcard, base_domain) = match dns_name.as_str().strip_prefix("*.") {
-            Some(base) => (true, base),
-            None => (false, dns_name.as_str()),
-        };
+        let identifiers: Vec<OwnedValue> = domains
+            .iter()
+            .map(|domain| json!({ "type": "dns", "value": domain.dns_name.as_str() }))
+            .collect();
         let response = self
             .account_post(
                 account,
                 &self.directory.new_order,
-                json!({
-                    "identifiers": [{ "type": "dns", "value": dns_name.as_str() }]
-                })
-                .encode()
-                .as_bytes(),
+                json!({ "identifiers": identifiers }).encode().as_bytes(),
             )
             .await?;
         let order_url = response.location()?;
@@ -807,17 +799,30 @@ impl<T: HttpTransport> AcmeClient<T> {
         for authorization_url in &order.authorizations {
             check_origin(self.origin.as_ref(), authorization_url)?;
         }
+        let mut remaining: HashSet<(String, bool)> = domains
+            .iter()
+            .map(|domain| (domain.base_domain.clone(), domain.is_wildcard))
+            .collect();
+        if order.authorizations.len() != remaining.len() {
+            return Err(invalid_data(
+                "ACME order authorization count does not match the requested DNS names",
+            ));
+        }
         for authorization_url in &order.authorizations {
             self.complete_authorization(
                 account,
-                base_domain,
-                is_wildcard,
+                &mut remaining,
                 authorization_url,
                 handler,
                 expires_at,
                 presented,
             )
             .await?;
+        }
+        if !remaining.is_empty() {
+            return Err(invalid_data(
+                "ACME order is missing authorizations for requested DNS names",
+            ));
         }
         let ready = if order.status == "ready" {
             order
@@ -829,9 +834,11 @@ impl<T: HttpTransport> AcmeClient<T> {
             .as_deref()
             .ok_or_else(|| invalid_data("ACME order has no finalize URL"))?;
         let certificate_key = self.options.certificate_key_algorithm.generate()?;
-        let csr = CertificateSigningRequest::builder()
-            .dns_name(dns_name.clone())
-            .build(&certificate_key)?;
+        let mut csr_builder = CertificateSigningRequest::builder();
+        for domain in domains {
+            csr_builder = csr_builder.dns_name(domain.dns_name.clone());
+        }
+        let csr = csr_builder.build(&certificate_key)?;
         let response = self
             .account_post(
                 account,
@@ -857,15 +864,13 @@ impl<T: HttpTransport> AcmeClient<T> {
             .ok_or_else(|| invalid_data("valid ACME order has no certificate URL"))?;
         let response = self.account_post(account, &certificate_url, b"").await?;
         let certificate_pem = String::from_utf8(response.body.to_vec())?;
-        validate_certificate_chain(certificate_pem, &dns_name, &certificate_key)
+        validate_certificate_chain(certificate_pem, domains, &certificate_key)
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn complete_authorization(
         &self,
         account: &Account,
-        base_domain: &str,
-        expect_wildcard: bool,
+        remaining: &mut HashSet<(String, bool)>,
         authorization_url: &str,
         handler: &(impl ChallengeHandler + ?Sized),
         expires_at: SystemTime,
@@ -875,15 +880,12 @@ impl<T: HttpTransport> AcmeClient<T> {
             .account_post(account, authorization_url, b"")
             .await?
             .json()?;
+        let base_domain = authorization.identifier.value.to_ascii_lowercase();
         if authorization.identifier.kind != "dns"
-            || !authorization
-                .identifier
-                .value
-                .eq_ignore_ascii_case(base_domain)
-            || authorization.wildcard != expect_wildcard
+            || !remaining.remove(&(base_domain.clone(), authorization.wildcard))
         {
             return Err(invalid_data(
-                "ACME authorization does not match the requested DNS name",
+                "ACME authorization does not match the requested DNS names",
             ));
         }
         match authorization.status.as_str() {
@@ -920,13 +922,13 @@ impl<T: HttpTransport> AcmeClient<T> {
         let key_authorization = format!("{token}.{thumbprint}");
         let publication = match challenge_type {
             ChallengeType::Http01 => PresentedChallenge::Http01(Http01Challenge {
-                domain: base_domain.to_owned(),
+                domain: base_domain,
                 key_authorization,
                 token,
                 expires_at,
             }),
             ChallengeType::Dns01 => PresentedChallenge::Dns01(Dns01Challenge {
-                domain: base_domain.to_owned(),
+                domain: base_domain,
                 wildcard: authorization.wildcard,
                 token,
                 txt_value: URL_SAFE_NO_PAD
@@ -1064,21 +1066,71 @@ impl<T: HttpTransport> AcmeClient<T> {
     }
 }
 
+struct RequestedDomain {
+    dns_name: DnsName,
+    base_domain: String,
+    is_wildcard: bool,
+}
+
+fn parse_requested_domains<I, S>(domains: I) -> Result<Vec<RequestedDomain>, Error>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut parsed = Vec::new();
+    let mut seen = HashSet::new();
+    for domain in domains {
+        let domain = domain.as_ref();
+        if domain.parse::<IpAddr>().is_ok() {
+            return Err(invalid_data("IP address identifiers are not supported"));
+        }
+        let normalized = domain.to_ascii_lowercase();
+        let (is_wildcard, base_domain) = match normalized.strip_prefix("*.") {
+            Some(base) if !base.is_empty() => (true, base.to_owned()),
+            Some(_) => return Err(invalid_data("wildcard DNS name must have a base domain")),
+            None => (false, normalized.clone()),
+        };
+        if base_domain.parse::<IpAddr>().is_ok() {
+            return Err(invalid_data("IP address identifiers are not supported"));
+        }
+        if base_domain.split('.').any(|label| label == "*") {
+            return Err(invalid_data(
+                "wildcard DNS names must have a single leading '*' label",
+            ));
+        }
+        let dns_name = DnsName::new(normalized)?;
+        if seen.insert((base_domain.clone(), is_wildcard)) {
+            parsed.push(RequestedDomain {
+                dns_name,
+                base_domain,
+                is_wildcard,
+            });
+        }
+    }
+    if parsed.is_empty() {
+        return Err(invalid_data("at least one DNS name is required"));
+    }
+    Ok(parsed)
+}
+
 fn validate_certificate_chain(
     certificate_pem: String,
-    dns_name: &DnsName,
+    domains: &[RequestedDomain],
     certificate_key: &PrivateKey,
 ) -> Result<IssuedCertificate, Error> {
     let chain = Certificate::from_pem_chain(&certificate_pem)?;
     let leaf = chain
         .first()
         .ok_or_else(|| invalid_data("ACME server returned an empty certificate chain"))?;
-    if !leaf.subject_alt_names()?.iter().any(|name| {
-        matches!(name, SubjectAltName::Dns(name) if name.as_str().eq_ignore_ascii_case(dns_name.as_str()))
-    }) {
-        return Err(invalid_data(
-            "issued certificate does not contain the requested DNS name",
-        ));
+    let cert_sans = leaf.subject_alt_names()?;
+    for domain in domains {
+        if !cert_sans.iter().any(|name| {
+            matches!(name, SubjectAltName::Dns(name) if name.as_str().eq_ignore_ascii_case(domain.dns_name.as_str()))
+        }) {
+            return Err(invalid_data(
+                "issued certificate does not contain all requested DNS names",
+            ));
+        }
     }
     if leaf.public_key()? != certificate_key.public_key()? {
         return Err(invalid_data(
@@ -1601,6 +1653,37 @@ mod tests {
         }
     }
 
+    #[test]
+    fn parse_requested_domains_normalizes_deduplicates_and_rejects_empty() {
+        let empty: [&str; 0] = [];
+        assert!(parse_requested_domains(empty).is_err());
+
+        let domains = parse_requested_domains([
+            "Example.COM",
+            "*.EXAMPLE.com",
+            "example.com",
+            "*.example.com",
+        ])
+        .unwrap();
+        let names: Vec<_> = domains
+            .iter()
+            .map(|domain| {
+                (
+                    domain.dns_name.as_str(),
+                    domain.base_domain.as_str(),
+                    domain.is_wildcard,
+                )
+            })
+            .collect();
+        assert_eq!(
+            names,
+            [
+                ("example.com", "example.com", false),
+                ("*.example.com", "example.com", true),
+            ]
+        );
+    }
+
     #[allow(dead_code)]
     fn assert_send<F: std::future::Future + Send>(_: F) {}
 
@@ -1615,6 +1698,8 @@ mod tests {
     ) {
         assert_send(builder.build_with_transport(transport));
         assert_send(client.create_account(key, AccountOptions::new()));
-        assert_send(client.issue_certificate(account, "example.com", handler));
+        assert_send(client.issue_certificate(account, ["example.com", "*.example.com"], handler));
+        assert_send(client.issue_certificate(account, &["example.com"][..], handler));
+        assert_send(client.issue_certificate(account, vec!["example.com".to_owned()], handler));
     }
 }
