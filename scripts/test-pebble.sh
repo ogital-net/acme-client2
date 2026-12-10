@@ -55,7 +55,7 @@ docker run --detach --name "$dns_container" \
     --env PEBBLE_VA_ALWAYS_VALID=0 --env PEBBLE_VA_NOSLEEP=1 \
     --env PEBBLE_WFE_NONCEREJECT=0 --env PEBBLE_AUTHZREUSE=0 \
     --env PEBBLE_ALTERNATE_ROOTS=0 --env PEBBLE_CHAIN_LENGTH=1 \
-    --mount "type=bind,src=$PWD/tests/pebble-config.json,dst=/test/pebble-config.json,readonly" \
+    --mount "type=bind,src=$PWD/tests/pebble-eab-config.json,dst=/test/pebble-config.json,readonly" \
     ghcr.io/letsencrypt/pebble:2.8.0@sha256:d9080f68f6cb6af8d82134ab26de0aaaf312ac9cba42aecc6d3aede6cb63007b \
     -config /test/pebble-config.json -strict=false -dnsserver challtestsrv:8053
 

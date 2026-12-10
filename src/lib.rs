@@ -9,7 +9,9 @@ mod transport;
 
 use std::{fmt, time::SystemTime};
 
+use base64_simd::{URL_SAFE, URL_SAFE_NO_PAD};
 use certutils::{PrivateKey, SignatureAlgorithm};
+use jose4rs::jws::AlgorithmIdentifier;
 use simd_json::{BorrowedValue, OwnedValue, json, prelude::*};
 
 pub use challenge::{
@@ -153,6 +155,159 @@ impl fmt::Debug for AccountKey {
     }
 }
 
+/// An HMAC JWS algorithm used for External Account Binding
+/// (RFC 8555 Section 7.3.4).
+///
+/// Defaults to [`Self::Hs256`]. Per RFC 7518 Section 3.2, the HMAC key must be
+/// at least as long as the hash output (32 bytes for `HS256`, 48 bytes for
+/// `HS384`, 64 bytes for `HS512`).
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+#[non_exhaustive]
+pub enum HmacAlgorithm {
+    /// HMAC using SHA-256 (`HS256`).
+    #[default]
+    Hs256,
+    /// HMAC using SHA-384 (`HS384`).
+    Hs384,
+    /// HMAC using SHA-512 (`HS512`).
+    Hs512,
+}
+
+impl HmacAlgorithm {
+    /// The JOSE algorithm identifier (`HS256`, `HS384`, or `HS512`).
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Hs256 => "HS256",
+            Self::Hs384 => "HS384",
+            Self::Hs512 => "HS512",
+        }
+    }
+
+    pub(crate) fn to_jose(self) -> AlgorithmIdentifier {
+        match self {
+            Self::Hs256 => AlgorithmIdentifier::HmacSha256,
+            Self::Hs384 => AlgorithmIdentifier::HmacSha384,
+            Self::Hs512 => AlgorithmIdentifier::HmacSha512,
+        }
+    }
+}
+
+impl fmt::Display for HmacAlgorithm {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
+
+impl AsRef<str> for HmacAlgorithm {
+    fn as_ref(&self) -> &str {
+        self.as_str()
+    }
+}
+
+/// External Account Binding (EAB) credentials supplied by a CA to associate a
+/// new ACME account with an existing external account (RFC 8555 Section 7.3.4).
+///
+/// Debug output redacts the HMAC key.
+///
+/// # Examples
+///
+/// ```
+/// use acme_client2::{Error, ExternalAccountBinding, HmacAlgorithm};
+///
+/// let key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"; // 32 zero bytes, base64url
+/// let eab = ExternalAccountBinding::from_base64url("kid-1", key)?;
+/// assert_eq!(eab.key_id(), "kid-1");
+/// assert_eq!(eab.algorithm(), HmacAlgorithm::Hs256);
+/// # Ok::<(), Error>(())
+/// ```
+#[derive(Clone)]
+pub struct ExternalAccountBinding {
+    pub(crate) kid: String,
+    pub(crate) hmac_key: Vec<u8>,
+    pub(crate) algorithm: HmacAlgorithm,
+}
+
+impl ExternalAccountBinding {
+    /// Create EAB credentials from a CA-assigned key identifier and raw HMAC
+    /// key bytes, defaulting to [`HmacAlgorithm::Hs256`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `kid` or `hmac_key` is empty.
+    pub fn from_bytes(kid: impl Into<String>, hmac_key: impl Into<Vec<u8>>) -> Result<Self, Error> {
+        let kid = kid.into();
+        let hmac_key = hmac_key.into();
+        if kid.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "ACME EAB key identifier must not be empty",
+            )
+            .into());
+        }
+        if hmac_key.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "ACME EAB HMAC key must not be empty",
+            )
+            .into());
+        }
+        Ok(Self {
+            kid,
+            hmac_key,
+            algorithm: HmacAlgorithm::default(),
+        })
+    }
+
+    /// Create EAB credentials from a CA-assigned key identifier and a
+    /// base64url-encoded HMAC key (with or without `=` padding), defaulting to
+    /// [`HmacAlgorithm::Hs256`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `kid` is empty, `hmac_key` is not valid base64url,
+    /// or the decoded key is empty.
+    pub fn from_base64url(kid: impl Into<String>, hmac_key: &str) -> Result<Self, Error> {
+        let decoded = if hmac_key.contains('=') {
+            URL_SAFE.decode_to_vec(hmac_key.as_bytes())
+        } else {
+            URL_SAFE_NO_PAD.decode_to_vec(hmac_key.as_bytes())
+        }?;
+        Self::from_bytes(kid, decoded)
+    }
+
+    /// Select the HMAC algorithm used to sign the EAB JWS.
+    /// Defaults to [`HmacAlgorithm::Hs256`].
+    #[must_use]
+    pub fn with_algorithm(mut self, algorithm: HmacAlgorithm) -> Self {
+        self.algorithm = algorithm;
+        self
+    }
+
+    /// The CA-assigned EAB key identifier (`kid`).
+    #[must_use]
+    pub fn key_id(&self) -> &str {
+        &self.kid
+    }
+
+    /// The HMAC algorithm used to sign the EAB JWS.
+    #[must_use]
+    pub fn algorithm(&self) -> HmacAlgorithm {
+        self.algorithm
+    }
+}
+
+impl fmt::Debug for ExternalAccountBinding {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ExternalAccountBinding")
+            .field("kid", &self.kid)
+            .field("algorithm", &self.algorithm)
+            .field("hmac_key", &"[redacted]")
+            .finish()
+    }
+}
+
 /// Options sent to the CA when registering an account.
 ///
 /// # Examples
@@ -171,6 +326,7 @@ impl fmt::Debug for AccountKey {
 pub struct AccountOptions {
     contact: Vec<String>,
     terms_of_service_agreed: bool,
+    pub(crate) external_account_binding: Option<ExternalAccountBinding>,
 }
 
 impl AccountOptions {
@@ -192,6 +348,13 @@ impl AccountOptions {
         self
     }
 
+    /// Attach External Account Binding (EAB) credentials for CAs that require
+    /// linking the new ACME account to an external account.
+    pub fn external_account_binding(mut self, binding: ExternalAccountBinding) -> Self {
+        self.external_account_binding = Some(binding);
+        self
+    }
+
     /// The contact URIs, in the order they were added.
     #[must_use]
     pub fn contacts(&self) -> &[String] {
@@ -204,7 +367,7 @@ impl AccountOptions {
         self.terms_of_service_agreed
     }
 
-    pub(crate) fn to_json_bytes(&self) -> Vec<u8> {
+    pub(crate) fn to_json_bytes(&self, eab_jws: Option<OwnedValue>) -> Vec<u8> {
         let mut object = json!({
             "termsOfServiceAgreed": self.terms_of_service_agreed,
         });
@@ -215,6 +378,9 @@ impl AccountOptions {
                 .map(|uri| OwnedValue::from(uri.as_str()))
                 .collect();
             let _ = object.insert("contact", OwnedValue::from(contacts));
+        }
+        if let Some(eab_jws) = eab_jws {
+            let _ = object.insert("externalAccountBinding", eab_jws);
         }
         object.encode().into_bytes()
     }

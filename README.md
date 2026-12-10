@@ -75,7 +75,11 @@ before registration. If registration is interrupted, retry with that same key.
 
 The example below registers using an already saved key. Review the CA's terms
 before calling `agree_to_terms_of_service()`; the client exposes the terms
-URL through `terms_of_service_url()`.
+URL through `terms_of_service_url()`. For CAs that require External Account
+Binding (`client.external_account_required()`), pass credentials via
+`AccountOptions::external_account_binding(ExternalAccountBinding::from_base64url(kid, hmac_key)?)`
+(defaulting to `HmacAlgorithm::Hs256`; use `.with_algorithm(...)` for `Hs384`
+or `Hs512`).
 
 ```rust,no_run
 use acme_client2::{

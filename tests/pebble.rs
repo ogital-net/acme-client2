@@ -6,8 +6,9 @@ use std::{
 };
 
 use acme_client2::{
-    AccountCredentials, AccountKey, AccountOptions, AcmeClient, Dns01, Dns01Challenge,
-    Dns01Handler, Error, Http01, Http01Challenge, Http01Handler, KeyAlgorithm,
+    AccountCredentials, AccountKey, AccountOptions, AcmeClient, AcmeProblem, Dns01, Dns01Challenge,
+    Dns01Handler, Error, ExternalAccountBinding, Http01, Http01Challenge, Http01Handler,
+    KeyAlgorithm,
 };
 use bytes::Bytes;
 use certutils::{
@@ -324,12 +325,36 @@ async fn pebble_dns01_issuance() {
         .build()
         .await
         .unwrap();
-    let account = client
+    assert!(client.external_account_required());
+
+    let missing_eab = client
         .create_account(
             AccountKey::generate_with(KeyAlgorithm::EcdsaP384).unwrap(),
             AccountOptions::new()
                 .contact("mailto:admin@example.test")
                 .agree_to_terms_of_service(),
+        )
+        .await
+        .err()
+        .unwrap();
+    let problem = missing_eab.downcast_ref::<AcmeProblem>().unwrap();
+    assert_eq!(
+        problem.problem_type.as_deref(),
+        Some("urn:ietf:params:acme:error:externalAccountRequired")
+    );
+
+    let eab = ExternalAccountBinding::from_base64url(
+        "pebble-eab-kid",
+        "cGViYmxlLWVhYi10ZXN0LWhtYWMta2V5LTAxMjM0NTY=",
+    )
+    .unwrap();
+    let account = client
+        .create_account(
+            AccountKey::generate_with(KeyAlgorithm::EcdsaP384).unwrap(),
+            AccountOptions::new()
+                .contact("mailto:admin@example.test")
+                .agree_to_terms_of_service()
+                .external_account_binding(eab),
         )
         .await
         .unwrap();

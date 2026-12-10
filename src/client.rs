@@ -23,6 +23,7 @@ use hyper_util::{
     rt::TokioExecutor,
 };
 use jose4rs::{
+    jwk::{JsonWebKey, OutputControlLevel, oct::OctetSequenceJsonWebKey},
     jws::{AlgorithmIdentifier, JsonWebSignature},
     jwx::JsonWebStructure,
 };
@@ -33,8 +34,8 @@ use tokio_aws_lc::{ClientConfig, TlsConnector, hyper::HttpsConnector};
 use crate::{
     Account, AccountCredentials, AccountKey, AccountOptions, AcmeProblem,
     Challenge as PresentedChallenge, ChallengeHandler, ChallengeType, Dns01Challenge, Error,
-    Http01Challenge, HttpResponseBody, HttpTransport, IssuedCertificate, KeyAlgorithm,
-    sha2::Sha256,
+    ExternalAccountBinding, Http01Challenge, HttpResponseBody, HttpTransport, IssuedCertificate,
+    KeyAlgorithm, sha2::Sha256,
 };
 
 /// The built-in Hyper client with TLS backed by AWS-LC.
@@ -435,6 +436,7 @@ impl FromJson for Directory {
 #[derive(Clone, Default)]
 struct DirectoryMeta {
     terms_of_service: Option<String>,
+    external_account_required: bool,
 }
 
 impl FromJson for DirectoryMeta {
@@ -442,6 +444,7 @@ impl FromJson for DirectoryMeta {
         let object = require_object(value, "directory meta")?;
         Ok(Self {
             terms_of_service: optional_str(object, "termsOfService")?,
+            external_account_required: optional_bool(object, "externalAccountRequired")?,
         })
     }
 }
@@ -608,6 +611,15 @@ impl<T: HttpTransport> AcmeClient<T> {
         self.directory.meta.terms_of_service.as_deref()
     }
 
+    /// Whether the CA advertises `externalAccountRequired: true` in its
+    /// directory metadata. When true, supply credentials via
+    /// [`AccountOptions::external_account_binding`] when registering a new
+    /// account.
+    #[must_use]
+    pub fn external_account_required(&self) -> bool {
+        self.directory.meta.external_account_required
+    }
+
     /// Register an account, or recover an existing account using the same key.
     /// Persist the key before calling, then persist [`Account::credentials`].
     /// See the [registration example](crate#register-and-persist-an-account).
@@ -627,12 +639,19 @@ impl<T: HttpTransport> AcmeClient<T> {
         key: AccountKey,
         options: AccountOptions,
     ) -> Result<Account, Error> {
+        let eab_jws = options
+            .external_account_binding
+            .as_ref()
+            .map(|eab| {
+                signed_external_account_binding(&key.inner, eab, &self.directory.new_account)
+            })
+            .transpose()?;
         let response = self
             .signed_post(
                 &key.inner,
                 None,
                 &self.directory.new_account,
-                &options.to_json_bytes(),
+                &options.to_json_bytes(eab_jws),
             )
             .await?;
         let url = response.location()?;
@@ -1395,6 +1414,24 @@ fn signed_request(
     Ok(jws.flattened_json_serialization(&jwk)?)
 }
 
+fn signed_external_account_binding(
+    account_key: &PrivateKey,
+    binding: &ExternalAccountBinding,
+    new_account_url: &str,
+) -> Result<OwnedValue, Error> {
+    let public_jwk = account_key
+        .to_jose_jwk()?
+        .to_json(OutputControlLevel::PublicOnly);
+    let hmac_jwk = JsonWebKey::from(OctetSequenceJsonWebKey::from_bytes(&binding.hmac_key));
+    let mut jws = JsonWebSignature::new();
+    jws.set_algorithm(binding.algorithm.to_jose());
+    jws.set_key_id_header_value(&binding.kid);
+    jws.set_header_name("url", new_account_url);
+    jws.set_payload(public_jwk.as_bytes());
+    let mut serialized = jws.flattened_json_serialization(&hmac_jwk)?.into_bytes();
+    Ok(simd_json::to_owned_value(&mut serialized)?)
+}
+
 #[cfg(test)]
 mod tests {
     use base64_simd::URL_SAFE_NO_PAD;
@@ -1620,22 +1657,88 @@ mod tests {
 
     #[test]
     fn account_options_json_omits_empty_contacts() {
-        let bare = parse_json(&AccountOptions::new().to_json_bytes());
+        let bare = parse_json(&AccountOptions::new().to_json_bytes(None));
         assert_eq!(bare["termsOfServiceAgreed"], false);
         assert!(bare.get("contact").is_none());
+        assert!(bare.get("externalAccountBinding").is_none());
 
         let full = parse_json(
             &AccountOptions::new()
                 .contact("mailto:a@example.com")
                 .contact("mailto:b@example.com")
                 .agree_to_terms_of_service()
-                .to_json_bytes(),
+                .to_json_bytes(None),
         );
         assert_eq!(full["termsOfServiceAgreed"], true);
         assert_eq!(
             full["contact"],
             json!(["mailto:a@example.com", "mailto:b@example.com"])
         );
+    }
+
+    #[test]
+    fn external_account_binding_builds_rfc8555_jws_and_enforces_key_size() {
+        use crate::HmacAlgorithm;
+
+        let account_key = PrivateKey::generate_p256().unwrap();
+        for (algorithm, key_len) in [
+            (HmacAlgorithm::Hs256, 32),
+            (HmacAlgorithm::Hs384, 48),
+            (HmacAlgorithm::Hs512, 64),
+        ] {
+            let raw_key = vec![0xab; key_len];
+            let padded = base64_simd::URL_SAFE.encode_to_string(&raw_key);
+            let unpadded = URL_SAFE_NO_PAD.encode_to_string(&raw_key);
+            for encoded in [padded.as_str(), unpadded.as_str()] {
+                let binding = ExternalAccountBinding::from_base64url("eab-kid-1", encoded)
+                    .unwrap()
+                    .with_algorithm(algorithm);
+                assert_eq!(binding.key_id(), "eab-kid-1");
+                assert_eq!(binding.algorithm(), algorithm);
+                let debug = format!("{binding:?}");
+                assert!(debug.contains("[redacted]"));
+                assert!(!debug.contains(encoded));
+
+                let eab = signed_external_account_binding(
+                    &account_key,
+                    &binding,
+                    "https://ca.example/new-account",
+                )
+                .unwrap();
+                let protected = decode_part(&eab, "protected");
+                assert_eq!(protected["alg"], algorithm.as_str());
+                assert_eq!(protected["kid"], "eab-kid-1");
+                assert_eq!(protected["url"], "https://ca.example/new-account");
+                assert!(protected.get("nonce").is_none());
+                assert!(protected.get("jwk").is_none());
+
+                let payload = decode_part(&eab, "payload");
+                assert_eq!(payload["kty"], "EC");
+                assert_eq!(payload["crv"], "P-256");
+                assert!(payload.get("d").is_none());
+
+                let jws =
+                    JsonWebSignature::from_flattened_json_serialization(&eab.encode()).unwrap();
+                let hmac_jwk = JsonWebKey::from(OctetSequenceJsonWebKey::from_bytes(&raw_key));
+                assert!(jws.verify_signature(&hmac_jwk).unwrap());
+            }
+
+            let short = ExternalAccountBinding::from_bytes("eab-kid", vec![0xcd; key_len - 1])
+                .unwrap()
+                .with_algorithm(algorithm);
+            assert!(
+                signed_external_account_binding(
+                    &account_key,
+                    &short,
+                    "https://ca.example/new-account",
+                )
+                .is_err()
+            );
+        }
+
+        assert!(ExternalAccountBinding::from_bytes("", vec![1; 32]).is_err());
+        assert!(ExternalAccountBinding::from_bytes("kid", vec![]).is_err());
+        assert!(ExternalAccountBinding::from_base64url("kid", "not!base64").is_err());
     }
 
     #[test]

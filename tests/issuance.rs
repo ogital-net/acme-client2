@@ -8,7 +8,8 @@ use std::{
 use acme_client2::{
     Account, AccountCredentials, AccountKey, AccountOptions, AcmeClient, AcmeClientBuilder,
     AcmeProblem, Challenge, ChallengeHandler, ChallengeType, Dns01, Dns01Challenge, Dns01Handler,
-    Error, Http01, Http01Challenge, Http01Handler, HttpTransport, KeyAlgorithm,
+    Error, ExternalAccountBinding, HmacAlgorithm, Http01, Http01Challenge, Http01Handler,
+    HttpTransport, KeyAlgorithm,
 };
 use base64_simd::URL_SAFE_NO_PAD;
 use bytes::Bytes;
@@ -22,7 +23,10 @@ use hyper_util::{
     client::legacy::{Client, connect::HttpConnector},
     rt::{TokioExecutor, TokioIo},
 };
-use jose4rs::{jwk::JsonWebKey, jws::JsonWebSignature};
+use jose4rs::{
+    jwk::{JsonWebKey, oct::OctetSequenceJsonWebKey},
+    jws::JsonWebSignature,
+};
 use simd_json::{OwnedValue as Value, json, prelude::*};
 use tokio::{net::TcpListener, task::JoinHandle};
 use tokio_aws_lc::{ClientConfig, ServerConfig, TlsAcceptor, TlsConnector, hyper::HttpsConnector};
@@ -81,6 +85,8 @@ struct State {
     duplicate_authorization: bool,
     fail_second_authorization: bool,
     drop_second_san: bool,
+    expected_eab: Option<(String, Vec<u8>)>,
+    eab_verified: bool,
     certificate_pem: Option<String>,
     publications: Vec<Http01Challenge>,
     dns_publications: Vec<Dns01Challenge>,
@@ -150,7 +156,10 @@ impl State {
                     "newNonce": format!("{}/nonce", self.base),
                     "newAccount": format!("{}/account", self.base),
                     "newOrder": format!("{}/order", self.base),
-                    "meta": { "termsOfService": "https://ca.example/terms" }
+                    "meta": {
+                        "termsOfService": "https://ca.example/terms",
+                        "externalAccountRequired": self.expected_eab.is_some()
+                    }
                 }),
             );
         }
@@ -237,6 +246,32 @@ impl State {
                 let payload = parse_json(&payload);
                 assert_eq!(payload["termsOfServiceAgreed"], true);
                 assert_eq!(payload["contact"], json!(["mailto:admin@test.example"]));
+                if let Some((expected_kid, expected_key)) = &self.expected_eab {
+                    let Some(eab) = payload.get("externalAccountBinding") else {
+                        return json_response(
+                            400,
+                            json!({
+                                "type": "urn:ietf:params:acme:error:externalAccountRequired",
+                                "detail": "externalAccountBinding is required"
+                            }),
+                        );
+                    };
+                    let eab_protected = parse_json(&decode(eab, "protected"));
+                    assert_eq!(eab_protected["kid"], expected_kid.as_str());
+                    assert_eq!(eab_protected["url"], format!("{}/account", self.base));
+                    assert!(eab_protected.get("nonce").is_none());
+                    assert!(eab_protected.get("jwk").is_none());
+                    let eab_payload = parse_json(&decode(eab, "payload"));
+                    assert_eq!(eab_payload, protected["jwk"]);
+                    let eab_jws =
+                        JsonWebSignature::from_flattened_json_serialization(&eab.encode()).unwrap();
+                    let hmac_jwk =
+                        JsonWebKey::from(OctetSequenceJsonWebKey::from_bytes(expected_key));
+                    assert!(eab_jws.verify_signature(&hmac_jwk).unwrap());
+                    self.eab_verified = true;
+                } else {
+                    assert!(payload.get("externalAccountBinding").is_none());
+                }
                 let account_status = if self.scenario == Scenario::DeactivatedAccount {
                     "deactivated"
                 } else {
@@ -668,6 +703,8 @@ impl TestCa {
             duplicate_authorization: false,
             fail_second_authorization: false,
             drop_second_san: false,
+            expected_eab: None,
+            eab_verified: false,
             certificate_pem: None,
             publications: Vec::new(),
             dns_publications: Vec::new(),
@@ -1732,12 +1769,70 @@ async fn multi_san_order_validates_authorizations_sans_and_cleans_up_all_challen
     assert!(ca.state.lock().unwrap().dns_publications.is_empty());
 }
 
+#[tokio::test]
+async fn external_account_binding_registers_with_eab_required_ca() {
+    let ca = TestCa::start(Scenario::Success).await;
+    assert!(!ca.client().await.external_account_required());
+
+    for (algorithm, key_len) in [
+        (HmacAlgorithm::Hs256, 32),
+        (HmacAlgorithm::Hs384, 48),
+        (HmacAlgorithm::Hs512, 64),
+    ] {
+        let ca = TestCa::start(Scenario::Success).await;
+        let hmac_key = vec![0x42; key_len];
+        ca.state.lock().unwrap().expected_eab = Some(("eab-kid-42".into(), hmac_key.clone()));
+        let client = ca.client().await;
+        assert!(client.external_account_required());
+
+        // Without EAB, the CA rejects registration.
+        let error = client
+            .create_account(
+                AccountKey::generate().unwrap(),
+                AccountOptions::new()
+                    .contact("mailto:admin@test.example")
+                    .agree_to_terms_of_service(),
+            )
+            .await
+            .err()
+            .unwrap();
+        let problem = error.downcast_ref::<AcmeProblem>().unwrap();
+        assert_eq!(
+            problem.problem_type.as_deref(),
+            Some("urn:ietf:params:acme:error:externalAccountRequired")
+        );
+
+        // With EAB, registration and subsequent issuance succeed.
+        let encoded_key = URL_SAFE_NO_PAD.encode_to_string(&hmac_key);
+        let binding = ExternalAccountBinding::from_base64url("eab-kid-42", &encoded_key)
+            .unwrap()
+            .with_algorithm(algorithm);
+        let account = client
+            .create_account(
+                AccountKey::generate_with(KeyAlgorithm::EcdsaP384).unwrap(),
+                AccountOptions::new()
+                    .contact("mailto:admin@test.example")
+                    .agree_to_terms_of_service()
+                    .external_account_binding(binding),
+            )
+            .await
+            .unwrap();
+        assert!(ca.state.lock().unwrap().eab_verified);
+        client
+            .issue_certificate(&account, [DOMAIN], &ca.handler(Behavior::Normal))
+            .await
+            .unwrap();
+    }
+}
+
 #[test]
 fn public_types_implement_debug_send_and_sync() {
     fn assert_traits<PublicType: std::fmt::Debug + Send + Sync>() {}
     assert_traits::<AcmeClient>();
     assert_traits::<AccountKey>();
     assert_traits::<KeyAlgorithm>();
+    assert_traits::<HmacAlgorithm>();
+    assert_traits::<ExternalAccountBinding>();
     assert_traits::<Account>();
     assert_traits::<acme_client2::AccountCredentials>();
     assert_traits::<AcmeClientBuilder>();
