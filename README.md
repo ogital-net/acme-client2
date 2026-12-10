@@ -99,11 +99,12 @@ async fn register(
 }
 ```
 
-Save the returned `AccountCredentials` for later runs. It implements Serde
-serialization and contains the account's private key, so treat the entire value
-as a secret. `restore_account()` loads it without a network request and requires
-the exact directory URL used at registration. Staging and production accounts
-are separate.
+Save the returned `AccountCredentials` for later runs using its `to_json()` /
+`from_json()` methods or by storing its fields directly. It contains the
+account's private key, so treat the entire value as a secret.
+`restore_account()` loads it without a network request and requires the exact
+directory URL used at registration. Staging and production accounts are
+separate.
 
 ## Publish challenges
 

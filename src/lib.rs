@@ -10,7 +10,7 @@ mod transport;
 use std::{fmt, time::SystemTime};
 
 use certutils::{PrivateKey, SignatureAlgorithm};
-use serde::{Deserialize, Serialize};
+use simd_json::{BorrowedValue, OwnedValue, json, prelude::*};
 
 pub use challenge::{
     Challenge, ChallengeHandler, ChallengeType, Dns01, Dns01Challenge, Dns01Handler, Http01,
@@ -166,11 +166,9 @@ impl fmt::Debug for AccountKey {
 /// assert_eq!(options.contacts(), ["mailto:admin@example.com"]);
 /// assert!(options.terms_of_service_agreed());
 /// ```
-#[derive(Clone, Debug, Default, Serialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Default)]
 #[must_use]
 pub struct AccountOptions {
-    #[serde(skip_serializing_if = "Vec::is_empty")]
     contact: Vec<String>,
     terms_of_service_agreed: bool,
 }
@@ -205,13 +203,48 @@ impl AccountOptions {
     pub fn terms_of_service_agreed(&self) -> bool {
         self.terms_of_service_agreed
     }
+
+    pub(crate) fn to_json_bytes(&self) -> Vec<u8> {
+        let mut object = json!({
+            "termsOfServiceAgreed": self.terms_of_service_agreed,
+        });
+        if !self.contact.is_empty() {
+            let contacts: Vec<OwnedValue> = self
+                .contact
+                .iter()
+                .map(|uri| OwnedValue::from(uri.as_str()))
+                .collect();
+            let _ = object.insert("contact", OwnedValue::from(contacts));
+        }
+        object.encode().into_bytes()
+    }
 }
 
 /// Serializable account state. Treat the entire value as a secret.
 ///
 /// The directory URL binds the account to its CA environment, preventing
 /// accidental reuse of staging credentials with a production directory.
-#[derive(Clone, Serialize, Deserialize)]
+/// Persist as JSON with [`Self::to_json`] / [`Self::from_json`], or store the
+/// public fields directly in your own secret store.
+///
+/// # Examples
+///
+/// ```
+/// use acme_client2::{AccountCredentials, Error};
+///
+/// let credentials = AccountCredentials {
+///     directory_url: "https://ca.example/directory".into(),
+///     account_url: "https://ca.example/account/1".into(),
+///     private_key_pem: "-----BEGIN PRIVATE KEY-----\n...\n-----END PRIVATE KEY-----\n".into(),
+/// };
+/// let encoded = credentials.to_json();
+/// let decoded = AccountCredentials::from_json(&encoded)?;
+/// assert_eq!(decoded.directory_url, credentials.directory_url);
+/// assert_eq!(decoded.account_url, credentials.account_url);
+/// assert_eq!(decoded.private_key_pem, credentials.private_key_pem);
+/// # Ok::<(), Error>(())
+/// ```
+#[derive(Clone)]
 pub struct AccountCredentials {
     /// The exact directory URL used to create this account.
     pub directory_url: String,
@@ -219,6 +252,53 @@ pub struct AccountCredentials {
     pub account_url: String,
     /// The secret account signing key, encoded as PKCS#8 PEM.
     pub private_key_pem: String,
+}
+
+impl AccountCredentials {
+    /// Serialize these credentials as a JSON object. Store the output securely;
+    /// it contains the account private key.
+    #[must_use]
+    pub fn to_json(&self) -> String {
+        json!({
+            "directory_url": self.directory_url.as_str(),
+            "account_url": self.account_url.as_str(),
+            "private_key_pem": self.private_key_pem.as_str(),
+        })
+        .encode()
+    }
+
+    /// Deserialize credentials previously produced by [`Self::to_json`].
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `json` is not a valid JSON object containing string
+    /// `directory_url`, `account_url`, and `private_key_pem` fields.
+    pub fn from_json(json: &str) -> Result<Self, Error> {
+        let mut bytes = json.as_bytes().to_vec();
+        let value = simd_json::to_borrowed_value(&mut bytes)?;
+        let required = |field: &str| -> Result<String, Error> {
+            match value.get(field) {
+                Some(BorrowedValue::String(text)) => Ok(text.as_ref().to_owned()),
+                _ => Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("ACME account credentials missing string field '{field}'"),
+                )
+                .into()),
+            }
+        };
+        if !value.is_object() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "ACME account credentials must be a JSON object",
+            )
+            .into());
+        }
+        Ok(Self {
+            directory_url: required("directory_url")?,
+            account_url: required("account_url")?,
+            private_key_pem: required("private_key_pem")?,
+        })
+    }
 }
 
 impl fmt::Debug for AccountCredentials {

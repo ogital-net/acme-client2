@@ -25,8 +25,7 @@ use jose4rs::{
     jws::{AlgorithmIdentifier, JsonWebSignature},
     jwx::JsonWebStructure,
 };
-use serde::{Deserialize, de::DeserializeOwned};
-use serde_json::{Value, json};
+use simd_json::{BorrowedValue, StaticNode, json, prelude::*};
 #[cfg(feature = "default-transport")]
 use tokio_aws_lc::{ClientConfig, TlsConnector, hyper::HttpsConnector};
 
@@ -300,19 +299,30 @@ struct AcmeResponse {
 }
 
 impl AcmeResponse {
-    fn json<T: DeserializeOwned>(&self) -> Result<T, Error> {
-        Ok(serde_json::from_slice(&self.body)?)
+    fn json<T: FromJson>(&self) -> Result<T, Error> {
+        let mut bytes = self.body.to_vec();
+        let value = simd_json::to_borrowed_value(&mut bytes)?;
+        T::from_json(&value)
     }
 
     fn checked(self) -> Result<Self, Error> {
         if self.status.is_success() {
             return Ok(self);
         }
-        let problem = serde_json::from_slice::<Value>(&self.body).unwrap_or_default();
+        let mut bytes = self.body.to_vec();
+        let problem = simd_json::to_borrowed_value(&mut bytes).ok();
         Err(AcmeProblem {
             status: self.status.as_u16(),
-            problem_type: problem["type"].as_str().map(str::to_owned),
-            detail: problem["detail"].as_str().map(str::to_owned),
+            problem_type: problem
+                .as_ref()
+                .and_then(|value| value.get("type"))
+                .and_then(ValueAsScalar::as_str)
+                .map(str::to_owned),
+            detail: problem
+                .as_ref()
+                .and_then(|value| value.get("detail"))
+                .and_then(ValueAsScalar::as_str)
+                .map(str::to_owned),
             body: String::from_utf8_lossy(&self.body).into_owned(),
         }
         .into())
@@ -328,52 +338,185 @@ impl AcmeResponse {
     }
 }
 
-#[derive(Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
+trait FromJson: Sized {
+    fn from_json(value: &BorrowedValue<'_>) -> Result<Self, Error>;
+}
+
+fn require_object<'a>(
+    value: &'a BorrowedValue<'_>,
+    context: &str,
+) -> Result<&'a BorrowedValue<'a>, Error> {
+    if value.is_object() {
+        Ok(value)
+    } else {
+        Err(invalid_data(format!(
+            "ACME {context} must be a JSON object"
+        )))
+    }
+}
+
+fn require_str(object: &BorrowedValue<'_>, field: &str) -> Result<String, Error> {
+    object
+        .get(field)
+        .and_then(ValueAsScalar::as_str)
+        .map(str::to_owned)
+        .ok_or_else(|| invalid_data(format!("ACME JSON missing string field '{field}'")))
+}
+
+fn optional_str(object: &BorrowedValue<'_>, field: &str) -> Result<Option<String>, Error> {
+    match object.get(field) {
+        None | Some(BorrowedValue::Static(StaticNode::Null)) => Ok(None),
+        Some(BorrowedValue::String(text)) => Ok(Some(text.as_ref().to_owned())),
+        Some(_) => Err(invalid_data(format!(
+            "ACME JSON field '{field}' must be a string"
+        ))),
+    }
+}
+
+fn optional_bool(object: &BorrowedValue<'_>, field: &str) -> Result<bool, Error> {
+    match object.get(field) {
+        None | Some(BorrowedValue::Static(StaticNode::Null)) => Ok(false),
+        Some(BorrowedValue::Static(StaticNode::Bool(flag))) => Ok(*flag),
+        Some(_) => Err(invalid_data(format!(
+            "ACME JSON field '{field}' must be a boolean"
+        ))),
+    }
+}
+
+fn optional_string_vec(object: &BorrowedValue<'_>, field: &str) -> Result<Vec<String>, Error> {
+    match object.get(field) {
+        None | Some(BorrowedValue::Static(StaticNode::Null)) => Ok(Vec::new()),
+        Some(BorrowedValue::Array(items)) => items
+            .iter()
+            .map(|item| {
+                item.as_str().map(str::to_owned).ok_or_else(|| {
+                    invalid_data(format!("ACME JSON field '{field}' must contain strings"))
+                })
+            })
+            .collect(),
+        Some(_) => Err(invalid_data(format!(
+            "ACME JSON field '{field}' must be an array"
+        ))),
+    }
+}
+
+fn optional_problem(object: &BorrowedValue<'_>, field: &str) -> Result<Option<Problem>, Error> {
+    match object.get(field) {
+        None | Some(BorrowedValue::Static(StaticNode::Null)) => Ok(None),
+        Some(value) => Problem::from_json(value).map(Some),
+    }
+}
+
+#[derive(Clone)]
 struct Directory {
     new_nonce: String,
     new_account: String,
     new_order: String,
-    #[serde(default)]
     meta: DirectoryMeta,
 }
 
-#[derive(Clone, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+impl FromJson for Directory {
+    fn from_json(value: &BorrowedValue<'_>) -> Result<Self, Error> {
+        let object = require_object(value, "directory")?;
+        let meta = match object.get("meta") {
+            None | Some(BorrowedValue::Static(StaticNode::Null)) => DirectoryMeta::default(),
+            Some(meta) => DirectoryMeta::from_json(meta)?,
+        };
+        Ok(Self {
+            new_nonce: require_str(object, "newNonce")?,
+            new_account: require_str(object, "newAccount")?,
+            new_order: require_str(object, "newOrder")?,
+            meta,
+        })
+    }
+}
+
+#[derive(Clone, Default)]
 struct DirectoryMeta {
     terms_of_service: Option<String>,
 }
 
-#[derive(Deserialize)]
+impl FromJson for DirectoryMeta {
+    fn from_json(value: &BorrowedValue<'_>) -> Result<Self, Error> {
+        let object = require_object(value, "directory meta")?;
+        Ok(Self {
+            terms_of_service: optional_str(object, "termsOfService")?,
+        })
+    }
+}
+
 struct Order {
     status: String,
-    #[serde(default)]
     authorizations: Vec<String>,
     finalize: Option<String>,
     certificate: Option<String>,
     error: Option<Problem>,
 }
 
-#[derive(Deserialize)]
+impl FromJson for Order {
+    fn from_json(value: &BorrowedValue<'_>) -> Result<Self, Error> {
+        let object = require_object(value, "order")?;
+        Ok(Self {
+            status: require_str(object, "status")?,
+            authorizations: optional_string_vec(object, "authorizations")?,
+            finalize: optional_str(object, "finalize")?,
+            certificate: optional_str(object, "certificate")?,
+            error: optional_problem(object, "error")?,
+        })
+    }
+}
+
 struct Identifier {
-    #[serde(rename = "type")]
     kind: String,
     value: String,
 }
 
-#[derive(Deserialize)]
+impl FromJson for Identifier {
+    fn from_json(value: &BorrowedValue<'_>) -> Result<Self, Error> {
+        let object = require_object(value, "identifier")?;
+        Ok(Self {
+            kind: require_str(object, "type")?,
+            value: require_str(object, "value")?,
+        })
+    }
+}
+
 struct Authorization {
     status: String,
     identifier: Identifier,
-    #[serde(default)]
     wildcard: bool,
-    #[serde(default)]
     challenges: Vec<Challenge>,
 }
 
-#[derive(Deserialize)]
+impl FromJson for Authorization {
+    fn from_json(value: &BorrowedValue<'_>) -> Result<Self, Error> {
+        let object = require_object(value, "authorization")?;
+        let identifier = object
+            .get("identifier")
+            .ok_or_else(|| invalid_data("ACME authorization missing 'identifier'"))
+            .and_then(Identifier::from_json)?;
+        let challenges = match object.get("challenges") {
+            None | Some(BorrowedValue::Static(StaticNode::Null)) => Vec::new(),
+            Some(BorrowedValue::Array(items)) => items
+                .iter()
+                .map(Challenge::from_json)
+                .collect::<Result<Vec<_>, _>>()?,
+            Some(_) => {
+                return Err(invalid_data(
+                    "ACME JSON field 'challenges' must be an array",
+                ));
+            }
+        };
+        Ok(Self {
+            status: require_str(object, "status")?,
+            identifier,
+            wildcard: optional_bool(object, "wildcard")?,
+            challenges,
+        })
+    }
+}
+
 struct Challenge {
-    #[serde(rename = "type")]
     kind: String,
     url: String,
     status: Option<String>,
@@ -381,16 +524,45 @@ struct Challenge {
     error: Option<Problem>,
 }
 
-#[derive(Deserialize)]
+impl FromJson for Challenge {
+    fn from_json(value: &BorrowedValue<'_>) -> Result<Self, Error> {
+        let object = require_object(value, "challenge")?;
+        Ok(Self {
+            kind: require_str(object, "type")?,
+            url: require_str(object, "url")?,
+            status: optional_str(object, "status")?,
+            token: optional_str(object, "token")?,
+            error: optional_problem(object, "error")?,
+        })
+    }
+}
+
 struct Problem {
-    #[serde(rename = "type")]
     kind: Option<String>,
     detail: Option<String>,
 }
 
-#[derive(Deserialize)]
+impl FromJson for Problem {
+    fn from_json(value: &BorrowedValue<'_>) -> Result<Self, Error> {
+        let object = require_object(value, "problem")?;
+        Ok(Self {
+            kind: optional_str(object, "type")?,
+            detail: optional_str(object, "detail")?,
+        })
+    }
+}
+
 struct AccountResource {
     status: String,
+}
+
+impl FromJson for AccountResource {
+    fn from_json(value: &BorrowedValue<'_>) -> Result<Self, Error> {
+        let object = require_object(value, "account")?;
+        Ok(Self {
+            status: require_str(object, "status")?,
+        })
+    }
 }
 
 impl AcmeClient<DefaultTransport> {
@@ -459,7 +631,7 @@ impl<T: HttpTransport> AcmeClient<T> {
                 &key.inner,
                 None,
                 &self.directory.new_account,
-                &serde_json::to_vec(&options)?,
+                &options.to_json_bytes(),
             )
             .await?;
         let url = response.location()?;
@@ -613,9 +785,11 @@ impl<T: HttpTransport> AcmeClient<T> {
             .account_post(
                 account,
                 &self.directory.new_order,
-                &serde_json::to_vec(&json!({
+                json!({
                     "identifiers": [{ "type": "dns", "value": dns_name.as_str() }]
-                }))?,
+                })
+                .encode()
+                .as_bytes(),
             )
             .await?;
         let order_url = response.location()?;
@@ -659,9 +833,11 @@ impl<T: HttpTransport> AcmeClient<T> {
             .account_post(
                 account,
                 finalize_url,
-                &serde_json::to_vec(&json!({
+                json!({
                     "csr": URL_SAFE_NO_PAD.encode_to_string(csr.as_der())
-                }))?,
+                })
+                .encode()
+                .as_bytes(),
             )
             .await?;
         let finalized: Order = response.json()?;
@@ -867,8 +1043,11 @@ impl<T: HttpTransport> AcmeClient<T> {
                 }
                 return Ok(response);
             }
-            let is_bad_nonce = serde_json::from_slice::<Value>(&response.body)
-                .is_ok_and(|problem| problem["type"] == "urn:ietf:params:acme:error:badNonce");
+            let mut body_bytes = response.body.to_vec();
+            let is_bad_nonce = simd_json::to_borrowed_value(&mut body_bytes).is_ok_and(|problem| {
+                problem.get("type").and_then(ValueAsScalar::as_str)
+                    == Some("urn:ietf:params:acme:error:badNonce")
+            });
             if is_bad_nonce && attempt < 2 {
                 retry_nonce = response_nonce;
                 continue;
@@ -1166,9 +1345,14 @@ mod tests {
     use base64_simd::URL_SAFE_NO_PAD;
     use http::Response;
     use http_body_util::Full;
-    use serde_json::Value;
+    use simd_json::OwnedValue as Value;
 
     use super::*;
+
+    fn parse_json(bytes: &[u8]) -> Value {
+        let mut buf = bytes.to_vec();
+        simd_json::to_owned_value(&mut buf).unwrap()
+    }
 
     #[derive(Clone)]
     struct DirectoryTransport(Bytes);
@@ -1207,23 +1391,23 @@ mod tests {
     fn decode_part(request: &Value, name: &str) -> Value {
         let encoded = request[name].as_str().unwrap();
         let decoded = URL_SAFE_NO_PAD.decode_to_vec(encoded.as_bytes()).unwrap();
-        serde_json::from_slice(&decoded).unwrap()
+        parse_json(&decoded)
     }
 
     #[test]
     fn new_account_request_embeds_public_jwk() {
         let key = PrivateKey::generate_p256().unwrap();
-        let request: Value = serde_json::from_str(
-            &signed_request(
+        let request = parse_json(
+            signed_request(
                 &key,
                 None,
                 "nonce-value",
                 "https://ca.example/new-account",
                 br#"{"termsOfServiceAgreed":true}"#,
             )
-            .unwrap(),
-        )
-        .unwrap();
+            .unwrap()
+            .as_bytes(),
+        );
 
         let protected = decode_part(&request, "protected");
         assert_eq!(protected["alg"], "ES256");
@@ -1241,17 +1425,17 @@ mod tests {
     #[test]
     fn account_request_uses_kid_and_supports_post_as_get() {
         let key = PrivateKey::generate_p256().unwrap();
-        let request: Value = serde_json::from_str(
-            &signed_request(
+        let request = parse_json(
+            signed_request(
                 &key,
                 Some("https://ca.example/account/1"),
                 "next-nonce",
                 "https://ca.example/order/1",
                 b"",
             )
-            .unwrap(),
-        )
-        .unwrap();
+            .unwrap()
+            .as_bytes(),
+        );
 
         let protected = decode_part(&request, "protected");
         assert_eq!(protected["kid"], "https://ca.example/account/1");
@@ -1366,7 +1550,7 @@ mod tests {
             br#"{"termsOfServiceAgreed":true}"#,
         )
         .unwrap();
-        let request: Value = serde_json::from_str(&serialized).unwrap();
+        let request = parse_json(serialized.as_bytes());
         let protected = decode_part(&request, "protected");
         assert_eq!(protected["alg"], "ES384");
         assert_eq!(protected["jwk"]["kty"], "EC");
@@ -1377,6 +1561,41 @@ mod tests {
             JsonWebSignature::from_flattened_json_serialization(serialized.as_bytes()).unwrap();
         let public_jwk = key.public_key().unwrap().to_jose_jwk().unwrap();
         assert!(signature.verify_signature(&public_jwk).unwrap());
+    }
+
+    #[test]
+    fn account_options_json_omits_empty_contacts() {
+        let bare = parse_json(&AccountOptions::new().to_json_bytes());
+        assert_eq!(bare["termsOfServiceAgreed"], false);
+        assert!(bare.get("contact").is_none());
+
+        let full = parse_json(
+            &AccountOptions::new()
+                .contact("mailto:a@example.com")
+                .contact("mailto:b@example.com")
+                .agree_to_terms_of_service()
+                .to_json_bytes(),
+        );
+        assert_eq!(full["termsOfServiceAgreed"], true);
+        assert_eq!(
+            full["contact"],
+            json!(["mailto:a@example.com", "mailto:b@example.com"])
+        );
+    }
+
+    #[test]
+    fn account_credentials_from_json_rejects_invalid_inputs() {
+        for bad in [
+            "not json",
+            "[]",
+            r#"{"directory_url":"https://ca.example/dir"}"#,
+            r#"{"directory_url":123,"account_url":"a","private_key_pem":"b"}"#,
+        ] {
+            assert!(
+                AccountCredentials::from_json(bad).is_err(),
+                "expected error for {bad}"
+            );
+        }
     }
 
     #[allow(dead_code)]

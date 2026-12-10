@@ -6,9 +6,9 @@ use std::{
 };
 
 use acme_client2::{
-    Account, AccountKey, AccountOptions, AcmeClient, AcmeClientBuilder, AcmeProblem, Challenge,
-    ChallengeHandler, ChallengeType, Dns01, Dns01Challenge, Dns01Handler, Error, Http01,
-    Http01Challenge, Http01Handler, HttpTransport, KeyAlgorithm,
+    Account, AccountCredentials, AccountKey, AccountOptions, AcmeClient, AcmeClientBuilder,
+    AcmeProblem, Challenge, ChallengeHandler, ChallengeType, Dns01, Dns01Challenge, Dns01Handler,
+    Error, Http01, Http01Challenge, Http01Handler, HttpTransport, KeyAlgorithm,
 };
 use base64_simd::URL_SAFE_NO_PAD;
 use bytes::Bytes;
@@ -23,7 +23,7 @@ use hyper_util::{
     rt::{TokioExecutor, TokioIo},
 };
 use jose4rs::{jwk::JsonWebKey, jws::JsonWebSignature};
-use serde_json::{Value, json};
+use simd_json::{OwnedValue as Value, json, prelude::*};
 use tokio::{net::TcpListener, task::JoinHandle};
 use tokio_aws_lc::{ClientConfig, ServerConfig, TlsAcceptor, TlsConnector, hyper::HttpsConnector};
 
@@ -156,8 +156,8 @@ impl State {
                 .unwrap()
                 .starts_with("acme-client2/")
         );
-        let envelope: Value = serde_json::from_slice(request.body()).unwrap();
-        let protected: Value = serde_json::from_slice(&decode(&envelope, "protected")).unwrap();
+        let envelope = parse_json(request.body());
+        let protected = parse_json(&decode(&envelope, "protected"));
         assert!(
             [&self.base, &self.alternate_base()]
                 .iter()
@@ -174,9 +174,8 @@ impl State {
             };
             assert_eq!(protected["alg"], expected_alg);
             self.account_alg = Some(expected_alg);
-            self.account_jwk = Some(
-                JsonWebKey::from_json(serde_json::to_vec(&protected["jwk"]).unwrap()).unwrap(),
-            );
+            self.account_jwk =
+                Some(JsonWebKey::from_json(protected["jwk"].encode().into_bytes()).unwrap());
         } else {
             assert_eq!(protected["alg"], self.account_alg.unwrap());
             assert_eq!(protected["kid"], format!("{}/account/1", self.base));
@@ -218,7 +217,7 @@ impl State {
                         .insert("replay-nonce", nonce.parse().unwrap());
                     return response;
                 }
-                let payload: Value = serde_json::from_slice(&payload).unwrap();
+                let payload = parse_json(&payload);
                 assert_eq!(payload["termsOfServiceAgreed"], true);
                 assert_eq!(payload["contact"], json!(["mailto:admin@test.example"]));
                 let account_status = if self.scenario == Scenario::DeactivatedAccount {
@@ -241,7 +240,7 @@ impl State {
                 response
             }
             "/order" => {
-                let payload: Value = serde_json::from_slice(&payload).unwrap();
+                let payload = parse_json(&payload);
                 let identifiers = payload["identifiers"].as_array().unwrap();
                 assert_eq!(identifiers.len(), 1);
                 assert_eq!(identifiers[0]["type"], "dns");
@@ -302,13 +301,13 @@ impl State {
                         self.base.clone()
                     };
                     json!({
-                        "type": kind,
+                        "type": *kind,
                         "url": format!("{challenge_base}/challenge/{path}"),
                         "token": if self.scenario == Scenario::UnsafeToken { "../unsafe" } else { "token-123_ABC" },
                         "error": if failed && matches!(*kind, "http-01" | "dns-01") {
                             json!({ "type": "urn:ietf:params:acme:error:connection", "detail": "connection refused" })
                         } else {
-                            Value::Null
+                            json!(null)
                         }
                     })
                 }).collect();
@@ -334,10 +333,7 @@ impl State {
                 )
             }
             "/challenge/1" => {
-                assert_eq!(
-                    serde_json::from_slice::<Value>(&payload).unwrap(),
-                    json!({})
-                );
+                assert_eq!(parse_json(&payload), json!({}));
                 let challenge = self
                     .publication
                     .as_ref()
@@ -366,10 +362,7 @@ impl State {
                 response
             }
             "/challenge/dns" => {
-                assert_eq!(
-                    serde_json::from_slice::<Value>(&payload).unwrap(),
-                    json!({})
-                );
+                assert_eq!(parse_json(&payload), json!({}));
                 let challenge = self
                     .dns_publication
                     .as_ref()
@@ -429,7 +422,7 @@ impl State {
                         }),
                     );
                 }
-                let payload: Value = serde_json::from_slice(&payload).unwrap();
+                let payload = parse_json(&payload);
                 let csr = CertificateSigningRequest::from_der(
                     &URL_SAFE_NO_PAD
                         .decode_to_vec(payload["csr"].as_str().unwrap().as_bytes())
@@ -512,6 +505,11 @@ fn name(common_name: &str) -> DistinguishedName {
         .unwrap()
 }
 
+fn parse_json(bytes: &[u8]) -> Value {
+    let mut buf = bytes.to_vec();
+    simd_json::to_owned_value(&mut buf).unwrap()
+}
+
 fn decode(envelope: &Value, field: &str) -> Vec<u8> {
     URL_SAFE_NO_PAD
         .decode_to_vec(envelope[field].as_str().unwrap().as_bytes())
@@ -522,7 +520,7 @@ fn json_response(status: u16, body: Value) -> Response<Full<Bytes>> {
     Response::builder()
         .status(status)
         .header("content-type", "application/json")
-        .body(Full::new(Bytes::from(serde_json::to_vec(&body).unwrap())))
+        .body(Full::new(Bytes::from(body.encode().into_bytes())))
         .unwrap()
 }
 
@@ -889,9 +887,9 @@ async fn issues_certificate_with_restored_credentials_and_cleans_up() {
         assert!(!debug.contains("BEGIN PRIVATE KEY"));
         assert!(!debug.contains(&credentials.private_key_pem));
     }
-    let serialized = serde_json::to_vec(&credentials).unwrap();
+    let serialized = credentials.to_json();
     let restored = client
-        .restore_account(serde_json::from_slice(&serialized).unwrap())
+        .restore_account(AccountCredentials::from_json(&serialized).unwrap())
         .unwrap();
     assert_eq!(restored.url(), account.url());
     let certificate = client

@@ -20,7 +20,7 @@ use hyper_util::{
     client::legacy::{Client, connect::HttpConnector},
     rt::{TokioExecutor, TokioIo},
 };
-use serde_json::json;
+use simd_json::{OwnedValue, json, prelude::*};
 use tokio::{net::TcpListener, task::JoinHandle};
 
 const DOMAIN: &str = "host.docker.internal";
@@ -149,17 +149,13 @@ async fn pebble_http01_issuance() {
         .unwrap();
     let account_url = account.url().to_owned();
     let credentials_path = std::path::Path::new(&test_dir).join("account.json");
-    fs::write(
-        &credentials_path,
-        serde_json::to_vec(&account.credentials().unwrap()).unwrap(),
-    )
-    .unwrap();
+    fs::write(&credentials_path, account.credentials().unwrap().to_json()).unwrap();
     drop(account);
     drop(client);
 
     let client = builder.build().await.unwrap();
-    let credentials: AccountCredentials =
-        serde_json::from_slice(&fs::read(credentials_path).unwrap()).unwrap();
+    let credentials =
+        AccountCredentials::from_json(&fs::read_to_string(credentials_path).unwrap()).unwrap();
     let account = client.restore_account(credentials).unwrap();
     assert_eq!(account.url(), account_url);
     let issued = client
@@ -241,12 +237,12 @@ struct DelegatedDnsHandler {
 }
 
 impl DelegatedDnsHandler {
-    async fn post_json(&self, path: &str, body: serde_json::Value) -> Result<(), Error> {
+    async fn post_json(&self, path: &str, body: OwnedValue) -> Result<(), Error> {
         let request = Request::builder()
             .method(Method::POST)
             .uri(format!("{}{path}", self.management_url))
             .header("content-type", "application/json")
-            .body(Full::new(Bytes::from(serde_json::to_vec(&body)?)))?;
+            .body(Full::new(Bytes::from(body.encode().into_bytes())))?;
         let response = tokio::time::timeout(Duration::from_secs(5), self.http.request(request))
             .await
             .map_err(|_| std::io::Error::other("challtestsrv request timed out"))??;
@@ -269,7 +265,7 @@ impl Dns01Handler for DelegatedDnsHandler {
             "/set-txt",
             json!({
                 "host": format!("{}.", self.delegated_target),
-                "value": challenge.txt_value,
+                "value": challenge.txt_value.as_str(),
             }),
         )
         .await?;
