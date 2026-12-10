@@ -729,6 +729,9 @@ impl<T: HttpTransport> AcmeClient<T> {
             Some(_) => return Err(invalid_data("wildcard DNS name must have a base domain")),
             None => (false, normalized.as_str()),
         };
+        if base_domain.parse::<IpAddr>().is_ok() {
+            return Err(invalid_data("IP address identifiers are not supported"));
+        }
         if base_domain.split('.').any(|label| label == "*") {
             return Err(invalid_data(
                 "wildcard DNS names must have a single leading '*' label",

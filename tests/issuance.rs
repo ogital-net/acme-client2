@@ -1358,7 +1358,13 @@ async fn wildcard_validation_rejects_malformed_names_and_mismatched_authorizatio
     ca.state.lock().unwrap().challenge_types = vec!["http-01", "dns-01"];
     let client = ca.client().await;
     let account = register(&client).await.unwrap();
-    for bad in ["*", "*.", "*.*.test.example", "foo.*.test.example"] {
+    for bad in [
+        "*",
+        "*.",
+        "*.*.test.example",
+        "foo.*.test.example",
+        "*.127.0.0.1",
+    ] {
         assert!(
             client
                 .issue_certificate(&account, bad, &ca.dns_handler(Behavior::Normal))
