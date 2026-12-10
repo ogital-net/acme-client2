@@ -2,14 +2,20 @@
 #![warn(missing_docs, missing_debug_implementations)]
 #![deny(non_ascii_idents)]
 
+mod challenge;
 mod client;
+mod sha2;
 mod transport;
 
-use std::{fmt, future::Future, time::SystemTime};
+use std::{fmt, time::SystemTime};
 
 use certutils::{PrivateKey, SignatureAlgorithm};
 use serde::{Deserialize, Serialize};
 
+pub use challenge::{
+    Challenge, ChallengeHandler, ChallengeType, Dns01, Dns01Challenge, Dns01Handler, Http01,
+    Http01Challenge, Http01Handler,
+};
 #[cfg(feature = "default-transport")]
 pub use client::DefaultTransport;
 pub use client::{AcmeClient, AcmeClientBuilder};
@@ -252,195 +258,6 @@ impl Account {
             account_url: self.url.clone(),
             private_key_pem: self.key.to_pkcs8_pem()?,
         })
-    }
-}
-
-/// A challenge method implemented by this version of the client.
-///
-/// Additional methods can be added in future versions. Handlers should reject
-/// methods they do not recognize in [`ChallengeHandler::supports`].
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-#[non_exhaustive]
-pub enum ChallengeType {
-    /// Serve a key authorization over HTTP on the identifier's port 80.
-    Http01,
-}
-
-impl ChallengeType {
-    /// The challenge type used by the ACME protocol.
-    #[must_use]
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Http01 => "http-01",
-        }
-    }
-
-    pub(crate) fn from_acme(value: &str) -> Option<Self> {
-        match value {
-            "http-01" => Some(Self::Http01),
-            _ => None,
-        }
-    }
-}
-
-impl fmt::Display for ChallengeType {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.as_str())
-    }
-}
-
-impl AsRef<str> for ChallengeType {
-    fn as_ref(&self) -> &str {
-        self.as_str()
-    }
-}
-
-/// Method-specific material to publish before the CA validates a challenge.
-///
-/// Future methods will have their own variants and payloads, without changing
-/// the [`ChallengeHandler`] lifecycle or the certificate issuance API.
-#[derive(Clone, Debug)]
-#[non_exhaustive]
-pub enum Challenge {
-    /// The response to serve for an HTTP-01 challenge.
-    Http01(Http01Challenge),
-}
-
-impl Challenge {
-    /// The method needed to publish this challenge.
-    #[must_use]
-    pub fn challenge_type(&self) -> ChallengeType {
-        match self {
-            Self::Http01(_) => ChallengeType::Http01,
-        }
-    }
-}
-
-impl From<Http01Challenge> for Challenge {
-    fn from(challenge: Http01Challenge) -> Self {
-        Self::Http01(challenge)
-    }
-}
-
-/// Application-owned publication and removal for supported challenge methods.
-///
-/// The client selects the first CA-offered challenge implemented by both the
-/// library and the handler. Unknown or unsupported methods are skipped; if none
-/// remain, issuance fails before publication or acknowledgement.
-///
-/// `present` must return only after the challenge is available to the CA.
-/// `cleanup` must be idempotent: it is also called when `present` fails or times
-/// out after partially publishing a challenge. The same challenge data is used
-/// for publication and cleanup.
-///
-/// Issuance attempts cleanup on success, error, and its own timeout. Dropping
-/// the issuance future or terminating the process cannot run async cleanup,
-/// so handlers should also expire stored challenges.
-///
-/// Implement this trait directly for method-aware dispatch, or implement
-/// [`Http01Handler`] for the HTTP-01-only convenience adapter, but not both.
-///
-/// This trait uses static dispatch and is not dyn-compatible. Use a concrete
-/// handler (which may dispatch to multiple backends internally), not a trait
-/// object. See the [challenge integration examples](crate#publish-http-01-challenges).
-pub trait ChallengeHandler: Sync {
-    /// Whether this handler can publish and clean up the given method.
-    /// Return false for unrecognized methods.
-    fn supports(&self, challenge_type: ChallengeType) -> bool;
-
-    /// Publish the supplied material and wait until it is available to the CA.
-    ///
-    /// # Errors
-    ///
-    /// Return an error if publication fails or the method is unsupported. Cleanup
-    /// will still be attempted, so partial publication must be removable.
-    fn present(&self, challenge: &Challenge) -> impl Future<Output = Result<(), Error>> + Send;
-
-    /// Remove previously published material; repeated removal should succeed.
-    ///
-    /// # Errors
-    ///
-    /// Return an error if the published material cannot be removed. An issuance
-    /// error takes precedence over this error when both operations fail.
-    fn cleanup(&self, challenge: &Challenge) -> impl Future<Output = Result<(), Error>> + Send;
-}
-
-/// An HTTP-01 response to publish before the CA is asked to validate it.
-#[derive(Clone, Debug)]
-pub struct Http01Challenge {
-    /// The DNS identifier being validated.
-    pub domain: String,
-    /// The exact URL-safe token supplied by the CA.
-    pub token: String,
-    /// Exact response body, without JSON encoding or additional quoting.
-    pub key_authorization: String,
-    /// Suggested storage expiry, matching the issuance deadline.
-    pub expires_at: SystemTime,
-}
-
-impl Http01Challenge {
-    /// The HTTP path the CA will request on port 80 of [`Self::domain`].
-    #[must_use]
-    pub fn path(&self) -> String {
-        format!("/.well-known/acme-challenge/{}", self.token)
-    }
-}
-
-/// HTTP-01-only convenience interface for challenge publication and removal.
-///
-/// Implementors automatically implement [`ChallengeHandler`], so existing
-/// HTTP-01 handlers can be passed directly to [`AcmeClient::issue_certificate`].
-///
-/// `present` must return only after the response is publicly available. Serve
-/// the exact path from [`Http01Challenge::path`] with the key authorization as
-/// a `text/plain` body. `cleanup` should be idempotent: it is also called when
-/// `present` fails or times out after partially publishing a challenge.
-///
-/// Issuance always attempts cleanup on success, error, and its own timeout.
-/// Dropping the issuance future or terminating the process cannot run async
-/// cleanup, so handlers should also expire stored challenges.
-///
-/// Like [`ChallengeHandler`], this trait uses static dispatch and is not
-/// dyn-compatible. See the [HTTP-01 example](crate#publish-http-01-challenges).
-pub trait Http01Handler: Sync {
-    /// Make the HTTP-01 response available on the challenge's exact path.
-    ///
-    /// # Errors
-    ///
-    /// Return an error if publication fails. Cleanup is attempted even when
-    /// publication only partially succeeds.
-    fn present(
-        &self,
-        challenge: &Http01Challenge,
-    ) -> impl Future<Output = Result<(), Error>> + Send;
-
-    /// Remove the HTTP-01 response, succeeding if it is already absent.
-    ///
-    /// # Errors
-    ///
-    /// Return an error if removal fails. An issuance error takes precedence over
-    /// a cleanup error when both operations fail.
-    fn cleanup(
-        &self,
-        challenge: &Http01Challenge,
-    ) -> impl Future<Output = Result<(), Error>> + Send;
-}
-
-impl<Handler: Http01Handler + ?Sized> ChallengeHandler for Handler {
-    fn supports(&self, challenge_type: ChallengeType) -> bool {
-        matches!(challenge_type, ChallengeType::Http01)
-    }
-
-    async fn present(&self, challenge: &Challenge) -> Result<(), Error> {
-        match challenge {
-            Challenge::Http01(challenge) => Http01Handler::present(self, challenge).await,
-        }
-    }
-
-    async fn cleanup(&self, challenge: &Challenge) -> Result<(), Error> {
-        match challenge {
-            Challenge::Http01(challenge) => Http01Handler::cleanup(self, challenge).await,
-        }
     }
 }
 

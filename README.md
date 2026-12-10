@@ -2,10 +2,11 @@
 
 An asynchronous Rust library for issuing ACME certificates. The client handles
 account registration, orders, validation, and certificate retrieval. Your
-application serves the HTTP-01 challenge responses and installs the certificates.
+application publishes HTTP-01 or DNS-01 challenge responses and installs the
+certificates.
 
-Each order covers one DNS name. HTTP-01 is the only supported challenge method;
-wildcard names and IP addresses are not supported.
+Each order covers one DNS name. Both HTTP-01 and DNS-01 are supported; wildcard
+names (`*.example.com`) require DNS-01. IP addresses are not supported.
 
 ## Setup
 
@@ -104,10 +105,24 @@ as a secret. `restore_account()` loads it without a network request and requires
 the exact directory URL used at registration. Staging and production accounts
 are separate.
 
-## Publish HTTP-01 challenges
+## Publish challenges
 
-Implement `Http01Handler` to connect the client to your HTTP server or challenge
-store. It has two asynchronous methods:
+Your application owns challenge publication and cleanup. Choose the method you
+need — HTTP-01 and DNS-01 are independent, so a DNS-01 consumer never has to
+implement HTTP-01 (or vice versa):
+
+- **HTTP-01**: implement `Http01Handler` and wrap it in `Http01(...)`.
+- **DNS-01**: implement `Dns01Handler` and wrap it in `Dns01(...)`.
+- **Method-aware dispatch**: implement `ChallengeHandler` directly when one
+  handler should accept multiple methods (`supports()` controls which challenges
+  are accepted).
+
+All three traits use static dispatch and require a concrete handler rather than
+a trait object.
+
+### HTTP-01
+
+Implement `Http01Handler` with two asynchronous methods:
 
 - `present(&self, challenge: &Http01Challenge) -> Result<(), Error>` publishes
   the response. Return only when it is reachable by the CA.
@@ -119,31 +134,80 @@ For each challenge, serve an HTTP `GET` on port 80 of `challenge.domain` at
 body with a `text/plain` content type. Match the domain and path, and stop serving
 the response at `challenge.expires_at`.
 
+### DNS-01
+
+Implement `Dns01Handler` with two asynchronous methods:
+
+- `present(&self, challenge: &Dns01Challenge) -> Result<(), Error>` adds a TXT
+  record containing `challenge.txt_value` and returns only after authoritative
+  nameservers serve it.
+- `cleanup(&self, challenge: &Dns01Challenge) -> Result<(), Error>` removes
+  that specific `challenge.txt_value`, succeeding if it is already absent.
+
+The CA queries `challenge.record_name()` (`_acme-challenge.<domain>`, with `*.`
+stripped for wildcard orders) and automatically follows any `CNAME` records in
+DNS. To avoid granting automated credentials access to your primary zone, add a
+static CNAME such as:
+
+```text
+_acme-challenge.example.com.  CNAME  _acme-challenge.acme.example.com.
+```
+
+Your `Dns01Handler` then maps `challenge.domain` (or `challenge.record_name()`)
+to `_acme-challenge.acme.example.com` and publishes `challenge.txt_value` there.
+Add `txt_value` to the TXT record set rather than replacing it, and remove only
+the matching value in `cleanup`, so concurrent authorizations sharing a record
+do not overwrite each other.
+
+```rust,no_run
+use acme_client2::{Dns01Challenge, Dns01Handler, Error};
+
+struct DelegatedDns {
+    // Your DNS API client and domain -> delegated record mapping.
+}
+
+impl Dns01Handler for DelegatedDns {
+    async fn present(&self, challenge: &Dns01Challenge) -> Result<(), Error> {
+        let target = format!("_acme-challenge.acme.{}", challenge.domain);
+        let _value = &challenge.txt_value;
+        let _ = target;
+        // Add TXT record at `target` and wait for authoritative propagation.
+        Ok(())
+    }
+
+    async fn cleanup(&self, challenge: &Dns01Challenge) -> Result<(), Error> {
+        let target = format!("_acme-challenge.acme.{}", challenge.domain);
+        let _value = &challenge.txt_value;
+        let _ = target;
+        // Remove only `_value` from `target`, succeeding if already absent.
+        Ok(())
+    }
+}
+```
+
+### Cleanup guarantees
+
 The library calls cleanup after success, failure, or its own issuance timeout,
 including when publication only partially succeeds. Dropping the issuance future
-or terminating the process prevents asynchronous cleanup, so the challenge store
-must also enforce expiry.
-
-`Http01Handler` implementations automatically implement `ChallengeHandler`.
-Implement `ChallengeHandler` directly instead if you need method-aware dispatch;
-its `supports()` method determines which challenges your handler accepts. Both
-traits use static dispatch and require a concrete handler rather than a trait
-object.
+or terminating the process prevents asynchronous cleanup, so challenge stores
+should also enforce `challenge.expires_at`.
 
 See [the Pebble integration test](https://github.com/ogital-net/acme-client2/blob/main/tests/pebble.rs)
-for an HTTP server and handler used together.
+for real HTTP-01 and DNS-01 handlers used against Pebble.
 
 ## Issue or renew
 
-Restore the account and pass your handler to `issue_certificate()`:
+Restore the account and pass a wrapped handler (`Http01(&handler)` or
+`Dns01(&handler)`) or a `ChallengeHandler` to `issue_certificate()`:
 
 ```rust,no_run
 use acme_client2::{
-    AccountCredentials, AcmeClient, Error, Http01Handler, IssuedCertificate,
+    AccountCredentials, AcmeClient, Dns01, Dns01Handler, Error, Http01, Http01Handler,
+    IssuedCertificate,
 };
 
 # #[cfg(feature = "default-transport")]
-async fn issue(
+async fn issue_http(
     credentials: AccountCredentials,
     handler: &impl Http01Handler,
 ) -> Result<IssuedCertificate, Error> {
@@ -153,7 +217,25 @@ async fn issue(
     .await?;
     let account = client.restore_account(credentials)?;
 
-    client.issue_certificate(&account, "example.com", handler).await
+    client
+        .issue_certificate(&account, "example.com", &Http01(handler))
+        .await
+}
+
+# #[cfg(feature = "default-transport")]
+async fn issue_wildcard_dns(
+    credentials: AccountCredentials,
+    handler: &impl Dns01Handler,
+) -> Result<IssuedCertificate, Error> {
+    let client = AcmeClient::new(
+        "https://acme-staging-v02.api.letsencrypt.org/directory",
+    )
+    .await?;
+    let account = client.restore_account(credentials)?;
+
+    client
+        .issue_certificate(&account, "*.example.com", &Dns01(handler))
+        .await
 }
 ```
 
@@ -224,12 +306,13 @@ Run the local tests and documentation examples:
 cargo test --locked
 ```
 
-The Pebble test performs issuance against a pinned local CA and serves real
-HTTP-01 responses. It requires Docker, curl, and an available port 5002:
+The Pebble tests perform issuance against a pinned local CA for both HTTP-01
+and DNS-01 (including CNAME delegation and wildcard certificates). They require
+Docker, curl, and an available port 5002:
 
 ```sh
 sh scripts/test-pebble.sh
 ```
 
-The script starts Pebble, runs the integration test, and removes its container
-and temporary files when it exits.
+The script starts Pebble and `pebble-challtestsrv`, runs the integration tests,
+and removes its containers, network, and temporary files when it exits.

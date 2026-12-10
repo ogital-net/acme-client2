@@ -6,20 +6,21 @@ use std::{
 };
 
 use acme_client2::{
-    AccountCredentials, AccountKey, AccountOptions, AcmeClient, Error, Http01Challenge,
-    Http01Handler,
+    AccountCredentials, AccountKey, AccountOptions, AcmeClient, Dns01, Dns01Challenge,
+    Dns01Handler, Error, Http01, Http01Challenge, Http01Handler, KeyAlgorithm,
 };
 use bytes::Bytes;
 use certutils::{
-    Certificate, CertificateVerifier, DnsName, PrivateKey, SubjectAltName, VerificationOptions,
-    VerificationPurpose,
+    Certificate, CertificateVerifier, DnsName, PrivateKey, SignatureAlgorithm, SubjectAltName,
+    VerificationOptions, VerificationPurpose,
 };
 use http_body_util::Full;
 use hyper::{Method, Request, Response, StatusCode, body::Incoming, server::conn::http1};
 use hyper_util::{
-    client::legacy::Client,
+    client::legacy::{Client, connect::HttpConnector},
     rt::{TokioExecutor, TokioIo},
 };
+use serde_json::json;
 use tokio::{net::TcpListener, task::JoinHandle};
 
 const DOMAIN: &str = "host.docker.internal";
@@ -162,7 +163,7 @@ async fn pebble_http01_issuance() {
     let account = client.restore_account(credentials).unwrap();
     assert_eq!(account.url(), account_url);
     let issued = client
-        .issue_certificate(&account, DOMAIN, &handler)
+        .issue_certificate(&account, DOMAIN, &Http01(&handler))
         .await
         .unwrap();
 
@@ -223,4 +224,152 @@ async fn pebble_http01_issuance() {
             .verify(leaf, &chain[1..], &verification)
             .is_err()
     );
+}
+
+#[derive(Default)]
+struct DnsState {
+    presentations: usize,
+    cleanups: usize,
+    wildcards: Vec<bool>,
+}
+
+struct DelegatedDnsHandler {
+    http: Client<HttpConnector, Full<Bytes>>,
+    management_url: String,
+    delegated_target: String,
+    state: Mutex<DnsState>,
+}
+
+impl DelegatedDnsHandler {
+    async fn post_json(&self, path: &str, body: serde_json::Value) -> Result<(), Error> {
+        let request = Request::builder()
+            .method(Method::POST)
+            .uri(format!("{}{path}", self.management_url))
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from(serde_json::to_vec(&body)?)))?;
+        let response = tokio::time::timeout(Duration::from_secs(5), self.http.request(request))
+            .await
+            .map_err(|_| std::io::Error::other("challtestsrv request timed out"))??;
+        if !response.status().is_success() {
+            return Err(std::io::Error::other(format!(
+                "challtestsrv {path} returned {}",
+                response.status()
+            ))
+            .into());
+        }
+        Ok(())
+    }
+}
+
+impl Dns01Handler for DelegatedDnsHandler {
+    async fn present(&self, challenge: &Dns01Challenge) -> Result<(), Error> {
+        assert_eq!(challenge.domain, "example.test");
+        assert_eq!(challenge.record_name(), "_acme-challenge.example.test");
+        self.post_json(
+            "/set-txt",
+            json!({
+                "host": format!("{}.", self.delegated_target),
+                "value": challenge.txt_value,
+            }),
+        )
+        .await?;
+        let mut state = self.state.lock().unwrap();
+        state.presentations += 1;
+        state.wildcards.push(challenge.wildcard);
+        Ok(())
+    }
+
+    async fn cleanup(&self, challenge: &Dns01Challenge) -> Result<(), Error> {
+        assert_eq!(challenge.domain, "example.test");
+        self.post_json(
+            "/clear-txt",
+            json!({
+                "host": format!("{}.", self.delegated_target),
+            }),
+        )
+        .await?;
+        self.state.lock().unwrap().cleanups += 1;
+        Ok(())
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires pinned Pebble and challtestsrv; run sh scripts/test-pebble.sh"]
+async fn pebble_dns01_issuance() {
+    let directory = std::env::var("PEBBLE_DNS_DIRECTORY_URL")
+        .expect("run this test through sh scripts/test-pebble.sh");
+    let management_url = std::env::var("PEBBLE_CHALLTESTSRV_URL")
+        .expect("run this test through sh scripts/test-pebble.sh");
+    let test_dir = std::env::var("PEBBLE_TEST_DIR").unwrap();
+
+    let handler = DelegatedDnsHandler {
+        http: Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>(),
+        management_url,
+        delegated_target: "_acme-challenge.acme.example.test".to_owned(),
+        state: Mutex::new(DnsState::default()),
+    };
+    handler
+        .post_json(
+            "/set-cname",
+            json!({
+                "host": "_acme-challenge.example.test.",
+                "target": "_acme-challenge.acme.example.test.",
+            }),
+        )
+        .await
+        .unwrap();
+
+    let client = AcmeClient::builder(&directory)
+        .danger_accept_invalid_certs()
+        .certificate_key_algorithm(KeyAlgorithm::EcdsaP384)
+        .request_timeout(Duration::from_secs(5))
+        .issuance_timeout(Duration::from_secs(60))
+        .poll_interval(Duration::from_millis(200))
+        .build()
+        .await
+        .unwrap();
+    let account = client
+        .create_account(
+            AccountKey::generate_with(KeyAlgorithm::EcdsaP384).unwrap(),
+            AccountOptions::new()
+                .contact("mailto:admin@example.test")
+                .agree_to_terms_of_service(),
+        )
+        .await
+        .unwrap();
+
+    let root = Certificate::from_pem(
+        &fs::read_to_string(std::path::Path::new(&test_dir).join("dns-root.pem")).unwrap(),
+    )
+    .unwrap();
+    let verifier = CertificateVerifier::new([root]);
+
+    for (requested, verify_host) in [
+        ("example.test", "example.test"),
+        ("*.example.test", "app.example.test"),
+    ] {
+        let issued = client
+            .issue_certificate(&account, requested, &Dns01(&handler))
+            .await
+            .unwrap();
+        let chain = Certificate::from_pem_chain(&issued.certificate_pem).unwrap();
+        assert!(chain.len() >= 2);
+        let leaf = &chain[0];
+        assert_eq!(
+            leaf.subject_alt_names().unwrap(),
+            vec![SubjectAltName::Dns(DnsName::new(requested).unwrap())]
+        );
+        let key = PrivateKey::from_pkcs8_pem(&issued.private_key_pem).unwrap();
+        assert_eq!(key.algorithm(), SignatureAlgorithm::EcdsaP384Sha384);
+        assert_eq!(leaf.public_key().unwrap(), key.public_key().unwrap());
+        let verification = VerificationOptions::new(VerificationPurpose::TlsServer)
+            .subject(SubjectAltName::Dns(DnsName::new(verify_host).unwrap()))
+            .at_time(SystemTime::now());
+        verifier.verify(leaf, &chain[1..], &verification).unwrap();
+    }
+
+    let state = handler.state.lock().unwrap();
+    assert_eq!(state.presentations, 2);
+    assert_eq!(state.cleanups, 2);
+    assert_eq!(state.wildcards, [false, true]);
 }

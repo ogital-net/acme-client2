@@ -7,8 +7,8 @@ use std::{
 
 use acme_client2::{
     Account, AccountKey, AccountOptions, AcmeClient, AcmeClientBuilder, AcmeProblem, Challenge,
-    ChallengeHandler, ChallengeType, Error, Http01Challenge, Http01Handler, HttpTransport,
-    KeyAlgorithm,
+    ChallengeHandler, ChallengeType, Dns01, Dns01Challenge, Dns01Handler, Error, Http01,
+    Http01Challenge, Http01Handler, HttpTransport, KeyAlgorithm,
 };
 use base64_simd::URL_SAFE_NO_PAD;
 use bytes::Bytes;
@@ -74,8 +74,11 @@ struct State {
     order_polls: usize,
     ready: bool,
     acknowledged: bool,
+    ordered_domain: String,
+    auth_wildcard_override: Option<bool>,
     certificate_pem: Option<String>,
     publication: Option<Http01Challenge>,
+    dns_publication: Option<Dns01Challenge>,
     events: Vec<&'static str>,
 }
 
@@ -239,10 +242,12 @@ impl State {
             }
             "/order" => {
                 let payload: Value = serde_json::from_slice(&payload).unwrap();
-                assert_eq!(
-                    payload["identifiers"],
-                    json!([{ "type": "dns", "value": DOMAIN }])
-                );
+                let identifiers = payload["identifiers"].as_array().unwrap();
+                assert_eq!(identifiers.len(), 1);
+                assert_eq!(identifiers[0]["type"], "dns");
+                let requested = identifiers[0]["value"].as_str().unwrap();
+                assert!(requested == DOMAIN || requested == format!("*.{DOMAIN}"));
+                self.ordered_domain = requested.to_owned();
                 let initial_status = if self.scenario == Scenario::ImmediateReadyOrder {
                     self.ready = true;
                     "ready"
@@ -281,10 +286,16 @@ impl State {
                     "valid"
                 };
                 let failed = status == "invalid";
+                let is_wildcard = self.ordered_domain.starts_with("*.");
+                let auth_wildcard = self.auth_wildcard_override.unwrap_or(is_wildcard);
                 let mut challenges: Vec<_> = self.challenge_types.iter().map(|kind| {
-                    let path = if *kind == "http-01" { "1" } else { "unsupported" };
+                    let path = match *kind {
+                        "http-01" => "1",
+                        "dns-01" => "dns",
+                        _ => "unsupported",
+                    };
                     let challenge_base = if self.scenario == Scenario::CrossOriginChallenge
-                        && *kind == "http-01"
+                        && matches!(*kind, "http-01" | "dns-01")
                     {
                         self.alternate_base()
                     } else {
@@ -294,7 +305,7 @@ impl State {
                         "type": kind,
                         "url": format!("{challenge_base}/challenge/{path}"),
                         "token": if self.scenario == Scenario::UnsafeToken { "../unsafe" } else { "token-123_ABC" },
-                        "error": if failed && *kind == "http-01" {
+                        "error": if failed && matches!(*kind, "http-01" | "dns-01") {
                             json!({ "type": "urn:ietf:params:acme:error:connection", "detail": "connection refused" })
                         } else {
                             Value::Null
@@ -317,6 +328,7 @@ impl State {
                     json!({
                         "status": status,
                         "identifier": { "type": "dns", "value": if self.scenario == Scenario::WrongAuthorization { "other.example" } else { DOMAIN } },
+                        "wildcard": auth_wildcard,
                         "challenges": challenges
                     }),
                 )
@@ -352,6 +364,42 @@ impl State {
                         .insert("retry-after", u64::MAX.to_string().parse().unwrap());
                 }
                 response
+            }
+            "/challenge/dns" => {
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&payload).unwrap(),
+                    json!({})
+                );
+                let challenge = self
+                    .dns_publication
+                    .as_ref()
+                    .expect("DNS-01 challenge must be published before acknowledgement");
+                assert_eq!(challenge.domain, DOMAIN);
+                assert_eq!(challenge.wildcard, self.ordered_domain.starts_with("*."));
+                assert_eq!(challenge.token, "token-123_ABC");
+                assert_eq!(challenge.record_name(), format!("_acme-challenge.{DOMAIN}"));
+                let key_auth = format!(
+                    "token-123_ABC.{}",
+                    self.account_jwk.as_ref().unwrap().thumbprint().unwrap()
+                );
+                let mut expected_digest = [0u8; 32];
+                // SAFETY: `key_auth` is readable for `key_auth.len()` bytes and
+                // `expected_digest` is a distinct 32-byte writable buffer.
+                unsafe {
+                    aws_lc_sys::SHA256(
+                        key_auth.as_ptr(),
+                        key_auth.len(),
+                        expected_digest.as_mut_ptr(),
+                    );
+                }
+                assert_eq!(
+                    challenge.txt_value,
+                    URL_SAFE_NO_PAD.encode_to_string(expected_digest)
+                );
+                assert!(challenge.expires_at > SystemTime::now());
+                self.acknowledged = true;
+                self.events.push("acknowledge");
+                json_response(200, json!({ "status": "processing" }))
             }
             "/order/1" => {
                 assert!(payload.is_empty());
@@ -390,12 +438,14 @@ impl State {
                 .unwrap();
                 assert_eq!(
                     csr.subject_alt_names().unwrap(),
-                    vec![SubjectAltName::Dns(DnsName::new(DOMAIN).unwrap())]
+                    vec![SubjectAltName::Dns(
+                        DnsName::new(self.ordered_domain.clone()).unwrap()
+                    )]
                 );
                 let domain = if self.scenario == Scenario::WrongDomain {
-                    "wrong.example"
+                    "wrong.example".to_owned()
                 } else {
-                    DOMAIN
+                    self.ordered_domain.clone()
                 };
                 let now = SystemTime::now();
                 let hour = Duration::from_secs(3600);
@@ -410,7 +460,7 @@ impl State {
                     csr.public_key().unwrap()
                 };
                 let leaf = Certificate::builder(
-                    name(domain),
+                    name(&domain),
                     Validity::new(start, end).unwrap(),
                     CertificateProfile::Server,
                 )
@@ -529,8 +579,11 @@ impl TestCa {
             order_polls: 0,
             ready: false,
             acknowledged: false,
+            ordered_domain: DOMAIN.to_owned(),
+            auth_wildcard_override: None,
             certificate_pem: None,
             publication: None,
+            dns_publication: None,
             events: Vec::new(),
         }));
         let server_state = state.clone();
@@ -576,11 +629,19 @@ impl TestCa {
         self.builder().build().await.unwrap()
     }
 
-    fn handler(&self, behavior: Behavior) -> Handler {
+    fn raw_handler(&self, behavior: Behavior) -> Handler {
         Handler {
             state: self.state.clone(),
             behavior,
         }
+    }
+
+    fn handler(&self, behavior: Behavior) -> Http01<Handler> {
+        Http01::new(self.raw_handler(behavior))
+    }
+
+    fn dns_handler(&self, behavior: Behavior) -> Dns01<Handler> {
+        Dns01::new(self.raw_handler(behavior))
     }
 }
 
@@ -633,8 +694,39 @@ impl Http01Handler for Handler {
     }
 }
 
+impl Dns01Handler for Handler {
+    async fn present(&self, challenge: &Dns01Challenge) -> Result<(), Error> {
+        {
+            let mut state = self.state.lock().unwrap();
+            state.events.push("present-dns");
+            state.dns_publication = Some(challenge.clone());
+        }
+        match self.behavior {
+            Behavior::FailPresent => Err(std::io::Error::other("dns publication failed").into()),
+            Behavior::HangPresent => std::future::pending().await,
+            _ => Ok(()),
+        }
+    }
+
+    async fn cleanup(&self, challenge: &Dns01Challenge) -> Result<(), Error> {
+        {
+            let mut state = self.state.lock().unwrap();
+            let published = state.dns_publication.as_ref().unwrap();
+            assert_eq!(published.token, challenge.token);
+            assert_eq!(published.txt_value, challenge.txt_value);
+            state.dns_publication = None;
+            state.events.push("cleanup-dns");
+        }
+        match self.behavior {
+            Behavior::FailCleanup => Err(std::io::Error::other("dns cleanup failed").into()),
+            Behavior::HangCleanup => std::future::pending().await,
+            _ => Ok(()),
+        }
+    }
+}
+
 struct MethodAwareHandler {
-    http: Handler,
+    http: Http01<Handler>,
     accept_http01: bool,
 }
 
@@ -646,14 +738,18 @@ impl ChallengeHandler for MethodAwareHandler {
     async fn present(&self, challenge: &Challenge) -> Result<(), Error> {
         assert_eq!(challenge.challenge_type().as_str(), "http-01");
         match challenge {
-            Challenge::Http01(challenge) => Http01Handler::present(&self.http, challenge).await,
+            Challenge::Http01(challenge) => {
+                Http01Handler::present(self.http.inner(), challenge).await
+            }
             _ => Err(std::io::Error::other("unsupported challenge method").into()),
         }
     }
 
     async fn cleanup(&self, challenge: &Challenge) -> Result<(), Error> {
         match challenge {
-            Challenge::Http01(challenge) => Http01Handler::cleanup(&self.http, challenge).await,
+            Challenge::Http01(challenge) => {
+                Http01Handler::cleanup(self.http.inner(), challenge).await
+            }
             _ => Err(std::io::Error::other("unsupported challenge method").into()),
         }
     }
@@ -1193,6 +1289,186 @@ async fn supports_p384_account_and_certificate_keys_independently() {
     }
 }
 
+#[tokio::test]
+async fn dns01_handler_issues_standard_and_wildcard_certificates() {
+    for requested in [DOMAIN, "*.test.example", "*.Test.EXAMPLE"] {
+        let ca = TestCa::start(Scenario::Success).await;
+        ca.state.lock().unwrap().challenge_types = vec!["http-01", "dns-01"];
+        let client = ca.client().await;
+        let account = register(&client).await.unwrap();
+        let raw = ca.raw_handler(Behavior::Normal);
+        let issued = client
+            .issue_certificate(&account, requested, &Dns01(&raw))
+            .await
+            .unwrap();
+        let chain = Certificate::from_pem_chain(&issued.certificate_pem).unwrap();
+        assert_eq!(
+            chain[0].subject_alt_names().unwrap(),
+            vec![SubjectAltName::Dns(
+                DnsName::new(requested.to_ascii_lowercase()).unwrap()
+            )]
+        );
+        let state = ca.state.lock().unwrap();
+        assert_eq!(
+            state.events,
+            ["present-dns", "acknowledge", "finalize", "cleanup-dns"]
+        );
+        assert!(state.publication.is_none());
+        assert!(state.dns_publication.is_none());
+    }
+}
+
+#[tokio::test]
+async fn dns01_cleans_up_on_failure_and_timeout() {
+    for (scenario, behavior, message) in [
+        (
+            Scenario::InvalidAuthorization,
+            Behavior::Normal,
+            "authorization is invalid",
+        ),
+        (
+            Scenario::Success,
+            Behavior::FailPresent,
+            "dns publication failed",
+        ),
+        (
+            Scenario::Success,
+            Behavior::HangPresent,
+            "issuance timed out",
+        ),
+    ] {
+        let ca = TestCa::start(scenario).await;
+        ca.state.lock().unwrap().challenge_types = vec!["dns-01"];
+        let client = ca.client().await;
+        let account = register(&client).await.unwrap();
+        let error = client
+            .issue_certificate(&account, "*.test.example", &ca.dns_handler(behavior))
+            .await
+            .err()
+            .unwrap();
+        assert!(error.to_string().contains(message), "{error}");
+        let state = ca.state.lock().unwrap();
+        assert_eq!(state.events.first(), Some(&"present-dns"));
+        assert_eq!(state.events.last(), Some(&"cleanup-dns"));
+        assert!(state.dns_publication.is_none());
+    }
+}
+
+#[tokio::test]
+async fn wildcard_validation_rejects_malformed_names_and_mismatched_authorizations() {
+    let ca = TestCa::start(Scenario::Success).await;
+    ca.state.lock().unwrap().challenge_types = vec!["http-01", "dns-01"];
+    let client = ca.client().await;
+    let account = register(&client).await.unwrap();
+    for bad in ["*", "*.", "*.*.test.example", "foo.*.test.example"] {
+        assert!(
+            client
+                .issue_certificate(&account, bad, &ca.dns_handler(Behavior::Normal))
+                .await
+                .is_err(),
+            "expected error for {bad}"
+        );
+    }
+    assert!(ca.state.lock().unwrap().events.is_empty());
+
+    // Wildcard order with a CA authorization that omits wildcard=true must fail before publication.
+    let ca = TestCa::start(Scenario::Success).await;
+    {
+        let mut state = ca.state.lock().unwrap();
+        state.challenge_types = vec!["dns-01"];
+        state.auth_wildcard_override = Some(false);
+    }
+    let client = ca.client().await;
+    let account = register(&client).await.unwrap();
+    let error = client
+        .issue_certificate(
+            &account,
+            "*.test.example",
+            &ca.dns_handler(Behavior::Normal),
+        )
+        .await
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("does not match"), "{error}");
+    assert!(ca.state.lock().unwrap().events.is_empty());
+
+    // Wildcard authorization that only offers http-01 must not fall back to HTTP-01.
+    struct BothHandler(Handler);
+    impl ChallengeHandler for BothHandler {
+        fn supports(&self, _: ChallengeType) -> bool {
+            true
+        }
+        async fn present(&self, challenge: &Challenge) -> Result<(), Error> {
+            match challenge {
+                Challenge::Http01(c) => Http01Handler::present(&self.0, c).await,
+                Challenge::Dns01(c) => Dns01Handler::present(&self.0, c).await,
+                _ => unreachable!(),
+            }
+        }
+        async fn cleanup(&self, challenge: &Challenge) -> Result<(), Error> {
+            match challenge {
+                Challenge::Http01(c) => Http01Handler::cleanup(&self.0, c).await,
+                Challenge::Dns01(c) => Dns01Handler::cleanup(&self.0, c).await,
+                _ => unreachable!(),
+            }
+        }
+    }
+    let ca = TestCa::start(Scenario::Success).await;
+    ca.state.lock().unwrap().challenge_types = vec!["http-01"];
+    let client = ca.client().await;
+    let account = register(&client).await.unwrap();
+    let error = client
+        .issue_certificate(
+            &account,
+            "*.test.example",
+            &BothHandler(ca.raw_handler(Behavior::Normal)),
+        )
+        .await
+        .err()
+        .unwrap();
+    assert!(
+        error.to_string().contains("no supported challenge"),
+        "{error}"
+    );
+    assert!(ca.state.lock().unwrap().events.is_empty());
+}
+
+#[tokio::test]
+async fn same_handler_type_can_implement_both_http01_and_dns01() {
+    let ca = TestCa::start(Scenario::Success).await;
+    ca.state.lock().unwrap().challenge_types = vec!["http-01", "dns-01"];
+    let client = ca.client().await;
+    let account = register(&client).await.unwrap();
+    let shared = Arc::new(ca.raw_handler(Behavior::Normal));
+
+    client
+        .issue_certificate(&account, DOMAIN, &Http01(shared.clone()))
+        .await
+        .unwrap();
+    assert_eq!(
+        ca.state.lock().unwrap().events,
+        ["present", "acknowledge", "finalize", "cleanup"]
+    );
+
+    let ca_dns = TestCa::start(Scenario::Success).await;
+    ca_dns.state.lock().unwrap().challenge_types = vec!["http-01", "dns-01"];
+    let client = ca_dns.client().await;
+    let account = register(&client).await.unwrap();
+    let shared = Arc::new(ca_dns.raw_handler(Behavior::Normal));
+    tokio::spawn(async move {
+        client
+            .issue_certificate(&account, "*.test.example", &Dns01(shared))
+            .await
+    })
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        ca_dns.state.lock().unwrap().events,
+        ["present-dns", "acknowledge", "finalize", "cleanup-dns"]
+    );
+}
+
 #[test]
 fn public_types_implement_debug_send_and_sync() {
     fn assert_traits<PublicType: std::fmt::Debug + Send + Sync>() {}
@@ -1206,6 +1482,9 @@ fn public_types_implement_debug_send_and_sync() {
     assert_traits::<ChallengeType>();
     assert_traits::<Challenge>();
     assert_traits::<Http01Challenge>();
+    assert_traits::<Dns01Challenge>();
+    assert_traits::<Http01<()>>();
+    assert_traits::<Dns01<()>>();
     assert_traits::<acme_client2::IssuedCertificate>();
     assert_traits::<AcmeProblem>();
     assert_traits::<Error>();
@@ -1231,10 +1510,13 @@ fn rust_sources_are_ascii() {
 
 #[test]
 fn challenge_types_support_standard_conversions_and_collections() {
-    let kinds = HashSet::from([ChallengeType::Http01]);
+    let kinds = HashSet::from([ChallengeType::Http01, ChallengeType::Dns01]);
     assert!(kinds.contains(&ChallengeType::Http01));
+    assert!(kinds.contains(&ChallengeType::Dns01));
     assert_eq!(ChallengeType::Http01.as_ref(), "http-01");
     assert_eq!(ChallengeType::Http01.to_string(), "http-01");
+    assert_eq!(ChallengeType::Dns01.as_ref(), "dns-01");
+    assert_eq!(ChallengeType::Dns01.to_string(), "dns-01");
     let http = Http01Challenge {
         domain: DOMAIN.into(),
         token: "token".into(),
@@ -1243,4 +1525,14 @@ fn challenge_types_support_standard_conversions_and_collections() {
     };
     let challenge: Challenge = http.into();
     assert_eq!(challenge.challenge_type(), ChallengeType::Http01);
+    let dns = Dns01Challenge {
+        domain: DOMAIN.into(),
+        wildcard: true,
+        token: "token".into(),
+        txt_value: "digest".into(),
+        expires_at: SystemTime::now(),
+    };
+    assert_eq!(dns.record_name(), format!("_acme-challenge.{DOMAIN}"));
+    let challenge: Challenge = dns.into();
+    assert_eq!(challenge.challenge_type(), ChallengeType::Dns01);
 }

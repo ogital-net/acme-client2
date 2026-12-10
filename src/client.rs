@@ -32,8 +32,9 @@ use tokio_aws_lc::{ClientConfig, TlsConnector, hyper::HttpsConnector};
 
 use crate::{
     Account, AccountCredentials, AccountKey, AccountOptions, AcmeProblem,
-    Challenge as PresentedChallenge, ChallengeHandler, ChallengeType, Error, Http01Challenge,
-    HttpResponseBody, HttpTransport, IssuedCertificate, KeyAlgorithm,
+    Challenge as PresentedChallenge, ChallengeHandler, ChallengeType, Dns01Challenge, Error,
+    Http01Challenge, HttpResponseBody, HttpTransport, IssuedCertificate, KeyAlgorithm,
+    sha2::Sha256,
 };
 
 /// The built-in Hyper client with TLS backed by AWS-LC.
@@ -500,16 +501,19 @@ impl<T: HttpTransport> AcmeClient<T> {
 
     /// Issue a certificate for one DNS name using a supported challenge method.
     ///
-    /// Currently only HTTP-01 is implemented. The handler advertises supported
-    /// methods through [`ChallengeHandler::supports`]; existing
-    /// [`crate::Http01Handler`] implementations are adapted automatically.
+    /// Supports HTTP-01 and DNS-01. The handler advertises supported methods
+    /// through [`ChallengeHandler::supports`]; wrap [`crate::Http01Handler`] or
+    /// [`crate::Dns01Handler`] implementations in [`crate::Http01`] or
+    /// [`crate::Dns01`], or implement [`ChallengeHandler`] directly.
+    ///
+    /// Wildcard DNS names (such as `*.example.com`) require a handler that
+    /// supports [`ChallengeType::Dns01`]. IP addresses are not supported.
     ///
     /// The returned leaf is checked for its DNS name, public key, and expiry, and
     /// each certificate in the chain must be signed by the next one. `notBefore`
     /// is not checked, so modest clock skew does not discard a fresh certificate.
     /// A fresh certificate key is generated for every order. Account keys are
-    /// never reused as certificate keys. Wildcards and IP addresses are not
-    /// supported.
+    /// never reused as certificate keys.
     ///
     /// Polling continues until the issuance timeout, using the larger of the
     /// configured poll interval and the CA's `Retry-After` header (delay-seconds
@@ -523,11 +527,11 @@ impl<T: HttpTransport> AcmeClient<T> {
     ///
     /// # Errors
     ///
-    /// Returns an error for invalid, wildcard, or IP address names, accounts from
-    /// another directory, unsupported challenges, failed authorization or
-    /// finalization, CA URLs on a different origin than the directory, invalid
-    /// certificates, cryptographic or HTTP failures, and timeouts. Handler
-    /// publication and cleanup errors are also returned.
+    /// Returns an error for invalid or IP address names, wildcard names without
+    /// DNS-01 support, accounts from another directory, unsupported challenges,
+    /// failed authorization or finalization, CA URLs on a different origin than
+    /// the directory, invalid certificates, cryptographic or HTTP failures, and
+    /// timeouts. Handler publication and cleanup errors are also returned.
     ///
     /// # Panics
     ///
@@ -537,22 +541,33 @@ impl<T: HttpTransport> AcmeClient<T> {
         &self,
         account: &Account,
         domain: &str,
-        handler: &impl ChallengeHandler,
+        handler: &(impl ChallengeHandler + ?Sized),
     ) -> Result<IssuedCertificate, Error> {
         if account.directory_url != self.directory_url {
             return Err(invalid_data(
                 "ACME account belongs to a different directory",
             ));
         }
-        if domain.split('.').any(|label| label == "*") {
-            return Err(invalid_data(
-                "HTTP-01 does not support wildcard certificates",
-            ));
-        }
         if domain.parse::<IpAddr>().is_ok() {
             return Err(invalid_data("IP address identifiers are not supported"));
         }
-        let dns_name = DnsName::new(domain.to_ascii_lowercase())?;
+        let normalized = domain.to_ascii_lowercase();
+        let (is_wildcard, base_domain) = match normalized.strip_prefix("*.") {
+            Some(base) if !base.is_empty() => (true, base),
+            Some(_) => return Err(invalid_data("wildcard DNS name must have a base domain")),
+            None => (false, normalized.as_str()),
+        };
+        if base_domain.split('.').any(|label| label == "*") {
+            return Err(invalid_data(
+                "wildcard DNS names must have a single leading '*' label",
+            ));
+        }
+        let dns_name = DnsName::new(normalized)?;
+        if is_wildcard && !handler.supports(ChallengeType::Dns01) {
+            return Err(invalid_data(
+                "wildcard certificates require a DNS-01 challenge handler",
+            ));
+        }
         let mut presented = Vec::new();
         let expires_at = SystemTime::now()
             .checked_add(self.options.issuance_timeout)
@@ -586,10 +601,14 @@ impl<T: HttpTransport> AcmeClient<T> {
         &self,
         account: &Account,
         dns_name: DnsName,
-        handler: &impl ChallengeHandler,
+        handler: &(impl ChallengeHandler + ?Sized),
         expires_at: SystemTime,
         presented: &mut Vec<PresentedChallenge>,
     ) -> Result<IssuedCertificate, Error> {
+        let (is_wildcard, base_domain) = match dns_name.as_str().strip_prefix("*.") {
+            Some(base) => (true, base),
+            None => (false, dns_name.as_str()),
+        };
         let response = self
             .account_post(
                 account,
@@ -614,7 +633,8 @@ impl<T: HttpTransport> AcmeClient<T> {
         for authorization_url in &order.authorizations {
             self.complete_authorization(
                 account,
-                dns_name.as_str(),
+                base_domain,
+                is_wildcard,
                 authorization_url,
                 handler,
                 expires_at,
@@ -661,12 +681,14 @@ impl<T: HttpTransport> AcmeClient<T> {
         validate_certificate_chain(certificate_pem, &dns_name, &certificate_key)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn complete_authorization(
         &self,
         account: &Account,
-        domain: &str,
+        base_domain: &str,
+        expect_wildcard: bool,
         authorization_url: &str,
-        handler: &impl ChallengeHandler,
+        handler: &(impl ChallengeHandler + ?Sized),
         expires_at: SystemTime,
         presented: &mut Vec<PresentedChallenge>,
     ) -> Result<(), Error> {
@@ -675,8 +697,11 @@ impl<T: HttpTransport> AcmeClient<T> {
             .await?
             .json()?;
         if authorization.identifier.kind != "dns"
-            || !authorization.identifier.value.eq_ignore_ascii_case(domain)
-            || authorization.wildcard
+            || !authorization
+                .identifier
+                .value
+                .eq_ignore_ascii_case(base_domain)
+            || authorization.wildcard != expect_wildcard
         {
             return Err(invalid_data(
                 "ACME authorization does not match the requested DNS name",
@@ -695,6 +720,9 @@ impl<T: HttpTransport> AcmeClient<T> {
                     return None;
                 }
                 let challenge_type = ChallengeType::from_acme(&challenge.kind)?;
+                if authorization.wildcard && challenge_type != ChallengeType::Dns01 {
+                    return None;
+                }
                 handler
                     .supports(challenge_type)
                     .then_some((challenge, challenge_type))
@@ -710,11 +738,20 @@ impl<T: HttpTransport> AcmeClient<T> {
             ));
         }
         let thumbprint = account.key.inner.to_jose_jwk()?.thumbprint()?;
+        let key_authorization = format!("{token}.{thumbprint}");
         let publication = match challenge_type {
             ChallengeType::Http01 => PresentedChallenge::Http01(Http01Challenge {
-                domain: domain.to_owned(),
-                key_authorization: format!("{token}.{thumbprint}"),
+                domain: base_domain.to_owned(),
+                key_authorization,
                 token,
+                expires_at,
+            }),
+            ChallengeType::Dns01 => PresentedChallenge::Dns01(Dns01Challenge {
+                domain: base_domain.to_owned(),
+                wildcard: authorization.wildcard,
+                token,
+                txt_value: URL_SAFE_NO_PAD
+                    .encode_to_string(Sha256::digest(key_authorization.as_bytes())),
                 expires_at,
             }),
         };

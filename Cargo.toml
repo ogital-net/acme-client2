@@ -5,7 +5,7 @@ edition = "2024"
 rust-version = "1.88"
 license = "BSD-2-Clause"
 repository = "https://github.com/ogital-net/acme-client2"
-description = "Asynchronous ACME certificate issuance with application-owned HTTP-01 challenges"
+description = "Asynchronous ACME certificate issuance with application-owned HTTP-01 and DNS-01 challenges"
 keywords = ["acme", "tls", "certificate", "https"]
 categories = ["authentication", "network-programming"]
 readme = "README.md"
@@ -17,6 +17,7 @@ default-transport = ["hyper", "dep:tokio-aws-lc"]
 hyper = ["dep:http-body", "dep:hyper-util"]
 
 [dependencies]
+aws-lc-sys = ">=0.42, <2"
 base64-simd = "0.8"
 bytes = "1"
 certutils = { version = "0.4", features = ["jose4rs"] }
