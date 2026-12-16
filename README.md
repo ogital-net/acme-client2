@@ -15,7 +15,7 @@ Requires Rust 1.88 or later and a Tokio runtime with I/O and time enabled.
 
 ```toml
 [dependencies]
-acme-client2 = "0.3"
+acme-client2 = "0.4"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "time"] }
 ```
 
@@ -35,7 +35,7 @@ used by `AcmeClient::new()` and `AcmeClientBuilder::build()`. To reuse your own
 Hyper adapter:
 
 ```toml
-acme-client2 = { version = "0.3", default-features = false, features = ["hyper"] }
+acme-client2 = { version = "0.4", default-features = false, features = ["hyper"] }
 ```
 
 Pass a clone to `build_with_transport()`. The returned `AcmeClient<T>` stores
