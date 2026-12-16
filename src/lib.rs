@@ -16,7 +16,7 @@ use simd_json::{BorrowedValue, OwnedValue, json, prelude::*};
 
 pub use challenge::{
     Challenge, ChallengeHandler, ChallengeType, Dns01, Dns01Challenge, Dns01Handler, Http01,
-    Http01Challenge, Http01Handler,
+    Http01Challenge, Http01Handler, PreApproved,
 };
 #[cfg(feature = "default-transport")]
 pub use client::DefaultTransport;
@@ -32,9 +32,9 @@ pub type Error = Box<dyn std::error::Error + Send + Sync + 'static>;
 
 /// A cryptographic key algorithm supported for account and certificate keys.
 ///
-/// Defaults to [`Self::EcdsaP256`] for broad ACME and TLS interoperability.
-/// Use [`Self::EcdsaP384`] with [`AccountKey::generate_with`] or
-/// [`AcmeClientBuilder::certificate_key_algorithm`] when P-384 keys are desired.
+/// Account keys default to [`Self::EcdsaP256`] ([`AccountKey::generate`]) for
+/// broad ACME interoperability, while per-order certificate keys default to
+/// [`Self::EcdsaP384`] ([`AcmeClientBuilder::certificate_key_algorithm`]).
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 #[non_exhaustive]
 pub enum KeyAlgorithm {
@@ -294,6 +294,18 @@ impl ExternalAccountBinding {
     #[must_use]
     pub fn algorithm(&self) -> HmacAlgorithm {
         self.algorithm
+    }
+}
+
+impl Drop for ExternalAccountBinding {
+    fn drop(&mut self) {
+        if !self.hmac_key.is_empty() {
+            // SAFETY: `self.hmac_key` is a valid mutable allocation of length
+            // `self.hmac_key.len()` owned exclusively by `self`.
+            unsafe {
+                aws_lc_sys::OPENSSL_cleanse(self.hmac_key.as_mut_ptr().cast(), self.hmac_key.len());
+            }
+        }
     }
 }
 

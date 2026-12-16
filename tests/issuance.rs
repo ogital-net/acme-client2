@@ -9,7 +9,7 @@ use acme_client2::{
     Account, AccountCredentials, AccountKey, AccountOptions, AcmeClient, AcmeClientBuilder,
     AcmeProblem, Challenge, ChallengeHandler, ChallengeType, Dns01, Dns01Challenge, Dns01Handler,
     Error, ExternalAccountBinding, HmacAlgorithm, Http01, Http01Challenge, Http01Handler,
-    HttpTransport, KeyAlgorithm,
+    HttpTransport, KeyAlgorithm, PreApproved,
 };
 use base64_simd::URL_SAFE_NO_PAD;
 use bytes::Bytes;
@@ -1854,15 +1854,30 @@ async fn wildcard_authorization_with_literal_prefix_and_omitted_wildcard_flag_su
     let client = ca.client().await;
     let account = register(&client).await.unwrap();
     let issued = client
-        .issue_certificate(
-            &account,
-            ["*.test.example"],
-            &ca.dns_handler(Behavior::Normal),
-        )
+        .issue_certificate(&account, ["*.test.example"], &PreApproved)
         .await
         .unwrap();
     assert!(issued.certificate_pem.contains("BEGIN CERTIFICATE"));
+    assert_eq!(
+        PrivateKey::from_pkcs8_pem(&issued.private_key_pem)
+            .unwrap()
+            .algorithm(),
+        SignatureAlgorithm::EcdsaP384Sha384
+    );
     assert_eq!(ca.state.lock().unwrap().events, ["finalize"]);
+
+    // PreApproved fails cleanly before publication if the CA returns a pending challenge.
+    let ca_pending_pre = TestCa::start(Scenario::Success).await;
+    ca_pending_pre.state.lock().unwrap().challenge_types = vec!["dns-01"];
+    let client_pre = ca_pending_pre.client().await;
+    let account_pre = register(&client_pre).await.unwrap();
+    let err = client_pre
+        .issue_certificate(&account_pre, ["*.test.example"], &PreApproved)
+        .await
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("no supported challenge"), "{err}");
+    assert!(ca_pending_pre.state.lock().unwrap().events.is_empty());
 
     // Also works when the authorization is pending and requires DNS-01 publication.
     let ca_pending = TestCa::start(Scenario::Success).await;
@@ -1907,6 +1922,7 @@ fn public_types_implement_debug_send_and_sync() {
     assert_traits::<Dns01Challenge>();
     assert_traits::<Http01<()>>();
     assert_traits::<Dns01<()>>();
+    assert_traits::<PreApproved>();
     assert_traits::<acme_client2::IssuedCertificate>();
     assert_traits::<AcmeProblem>();
     assert_traits::<Error>();

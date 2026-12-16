@@ -470,3 +470,33 @@ impl<H: Dns01Handler + ?Sized> ChallengeHandler for Dns01<H> {
         }
     }
 }
+
+/// A [`ChallengeHandler`] for CAs with pre-approved domain authorizations (such
+/// as AWS ACM ACME) that never require live challenge publication.
+///
+/// Advertises no supported challenge methods. Authorizations that are already
+/// `valid` succeed without challenge publication; any `pending` authorization
+/// fails with an unsupported-challenge error before anything is acknowledged.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PreApproved;
+
+impl ChallengeHandler for PreApproved {
+    fn supports(&self, _challenge_type: ChallengeType) -> bool {
+        false
+    }
+
+    async fn present(&self, challenge: &Challenge) -> Result<(), Error> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "pre-approved handler cannot publish {} challenges",
+                challenge.challenge_type()
+            ),
+        )
+        .into())
+    }
+
+    async fn cleanup(&self, _challenge: &Challenge) -> Result<(), Error> {
+        Ok(())
+    }
+}

@@ -56,7 +56,7 @@ struct ClientOptions {
 /// Configures transport, key, and polling limits, then fetches the ACME directory.
 ///
 /// Created by [`AcmeClient::builder`]. Defaults: 30 second requests, 10 minute
-/// issuance, 2 second minimum poll interval, [`KeyAlgorithm::EcdsaP256`]
+/// issuance, 2 second minimum poll interval, [`KeyAlgorithm::EcdsaP384`]
 /// certificate keys, and TLS verification enabled.
 #[derive(Clone, Debug)]
 #[must_use]
@@ -88,7 +88,7 @@ impl AcmeClientBuilder {
     }
 
     /// Algorithm used to generate per-order certificate keys.
-    /// Defaults to [`KeyAlgorithm::EcdsaP256`].
+    /// Defaults to [`KeyAlgorithm::EcdsaP384`].
     pub fn certificate_key_algorithm(mut self, algorithm: KeyAlgorithm) -> Self {
         self.options.certificate_key_algorithm = algorithm;
         self
@@ -595,7 +595,7 @@ impl AcmeClient<DefaultTransport> {
                 #[cfg(feature = "default-transport")]
                 accept_invalid_certs: false,
                 allow_cross_origin_urls: false,
-                certificate_key_algorithm: KeyAlgorithm::default(),
+                certificate_key_algorithm: KeyAlgorithm::EcdsaP384,
                 request_timeout: Duration::from_secs(30),
                 issuance_timeout: Duration::from_secs(10 * 60),
                 poll_interval: Duration::from_secs(2),
@@ -751,13 +751,6 @@ impl<T: HttpTransport> AcmeClient<T> {
             ));
         }
         let domains = parse_requested_domains(domains)?;
-        if domains.iter().any(|domain| domain.is_wildcard)
-            && !handler.supports(ChallengeType::Dns01)
-        {
-            return Err(invalid_data(
-                "wildcard certificates require a DNS-01 challenge handler",
-            ));
-        }
         let mut presented = Vec::new();
         let expires_at = SystemTime::now()
             .checked_add(self.options.issuance_timeout)

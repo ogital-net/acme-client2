@@ -256,9 +256,12 @@ The result contains:
 - `not_after`: the leaf certificate's expiry time.
 
 Every order generates a fresh certificate key, separate from the account key.
-Account and certificate keys default to `KeyAlgorithm::EcdsaP256`; opt into
-P-384 with `AccountKey::generate_with(KeyAlgorithm::EcdsaP384)` and
-`AcmeClientBuilder::certificate_key_algorithm(KeyAlgorithm::EcdsaP384)`.
+Account keys default to `KeyAlgorithm::EcdsaP256` (`AccountKey::generate_with`
+selects `KeyAlgorithm::EcdsaP384`), and certificate keys default to
+`KeyAlgorithm::EcdsaP384` (`AcmeClientBuilder::certificate_key_algorithm`
+selects `KeyAlgorithm::EcdsaP256`). For CAs with pre-approved domain
+authorizations (such as AWS ACM ACME), pass `&acme_client2::PreApproved` as the
+challenge handler.
 Your application is responsible for securely storing the result, updating its
 TLS configuration, and scheduling renewal before `not_after`. Renewal uses the
 same issuance call.
@@ -272,7 +275,7 @@ Use `AcmeClient::builder(directory_url)` to configure these defaults:
 | `request_timeout` | 30 seconds, also applied to each cleanup call |
 | `issuance_timeout` | 10 minutes, excluding cleanup |
 | `poll_interval` | 2 seconds |
-| `certificate_key_algorithm` | `KeyAlgorithm::EcdsaP256` |
+| `certificate_key_algorithm` | `KeyAlgorithm::EcdsaP384` |
 
 Request and issuance timeouts must be positive. Polling uses the larger of the
 configured interval and the CA's `Retry-After` header (delay-seconds or
