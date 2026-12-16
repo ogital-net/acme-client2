@@ -80,6 +80,7 @@ struct State {
     acknowledged: HashSet<usize>,
     ordered_domains: Vec<String>,
     auth_wildcard_override: Option<bool>,
+    literal_wildcard_identifier: bool,
     reverse_authorizations: bool,
     omit_last_authorization: bool,
     duplicate_authorization: bool,
@@ -400,20 +401,34 @@ impl State {
                         }),
                     );
                 }
+                let literal_wildcard = format!("*.{base_domain}");
                 let identifier_value = if self.scenario == Scenario::WrongAuthorization {
                     "other.example"
+                } else if self.literal_wildcard_identifier && is_wildcard {
+                    literal_wildcard.as_str()
                 } else {
                     base_domain.as_str()
                 };
-                json_response(
-                    200,
-                    json!({
-                        "status": status,
-                        "identifier": { "type": "dns", "value": identifier_value },
-                        "wildcard": auth_wildcard,
-                        "challenges": challenges
-                    }),
-                )
+                if self.literal_wildcard_identifier {
+                    json_response(
+                        200,
+                        json!({
+                            "status": status,
+                            "identifier": { "type": "dns", "value": identifier_value },
+                            "challenges": challenges
+                        }),
+                    )
+                } else {
+                    json_response(
+                        200,
+                        json!({
+                            "status": status,
+                            "identifier": { "type": "dns", "value": identifier_value },
+                            "wildcard": auth_wildcard,
+                            "challenges": challenges
+                        }),
+                    )
+                }
             }
             path if path.starts_with("/challenge/http/") => {
                 assert_eq!(parse_json(&payload), json!({}));
@@ -698,6 +713,7 @@ impl TestCa {
             acknowledged: HashSet::new(),
             ordered_domains: vec![DOMAIN.to_owned()],
             auth_wildcard_override: None,
+            literal_wildcard_identifier: false,
             reverse_authorizations: false,
             omit_last_authorization: false,
             duplicate_authorization: false,
@@ -1823,6 +1839,54 @@ async fn external_account_binding_registers_with_eab_required_ca() {
             .await
             .unwrap();
     }
+}
+
+#[tokio::test]
+async fn wildcard_authorization_with_literal_prefix_and_omitted_wildcard_flag_succeeds() {
+    // Matches AWS ACM ACME pre-approved wildcard authorizations:
+    // {"status": "valid", "identifier": {"type": "dns", "value": "*.test.example"}, "challenges": []}.
+    let ca = TestCa::start(Scenario::ImmediateReadyOrder).await;
+    {
+        let mut state = ca.state.lock().unwrap();
+        state.challenge_types = Vec::new();
+        state.literal_wildcard_identifier = true;
+    }
+    let client = ca.client().await;
+    let account = register(&client).await.unwrap();
+    let issued = client
+        .issue_certificate(
+            &account,
+            ["*.test.example"],
+            &ca.dns_handler(Behavior::Normal),
+        )
+        .await
+        .unwrap();
+    assert!(issued.certificate_pem.contains("BEGIN CERTIFICATE"));
+    assert_eq!(ca.state.lock().unwrap().events, ["finalize"]);
+
+    // Also works when the authorization is pending and requires DNS-01 publication.
+    let ca_pending = TestCa::start(Scenario::Success).await;
+    {
+        let mut state = ca_pending.state.lock().unwrap();
+        state.challenge_types = vec!["dns-01"];
+        state.literal_wildcard_identifier = true;
+    }
+    let client_pending = ca_pending.client().await;
+    let account_pending = register(&client_pending).await.unwrap();
+    client_pending
+        .issue_certificate(
+            &account_pending,
+            ["*.test.example"],
+            &ca_pending.dns_handler(Behavior::Normal),
+        )
+        .await
+        .unwrap();
+    let state = ca_pending.state.lock().unwrap();
+    assert_eq!(
+        state.events,
+        ["present-dns", "acknowledge", "finalize", "cleanup-dns"]
+    );
+    assert!(state.dns_publications.is_empty());
 }
 
 #[test]

@@ -899,9 +899,16 @@ impl<T: HttpTransport> AcmeClient<T> {
             .account_post(account, authorization_url, b"")
             .await?
             .json()?;
-        let base_domain = authorization.identifier.value.to_ascii_lowercase();
+        // Some CAs (including AWS ACM ACME) return a literal `*.` prefix in
+        // `identifier.value` and omit `"wildcard": true` on wildcard
+        // authorizations instead of the RFC 8555 Section 7.1.4 form.
+        let raw_domain = authorization.identifier.value.to_ascii_lowercase();
+        let (base_domain, is_wildcard) = match raw_domain.strip_prefix("*.") {
+            Some(stripped) => (stripped.to_owned(), true),
+            None => (raw_domain, authorization.wildcard),
+        };
         if authorization.identifier.kind != "dns"
-            || !remaining.remove(&(base_domain.clone(), authorization.wildcard))
+            || !remaining.remove(&(base_domain.clone(), is_wildcard))
         {
             return Err(invalid_data(
                 "ACME authorization does not match the requested DNS names",
@@ -920,7 +927,7 @@ impl<T: HttpTransport> AcmeClient<T> {
                     return None;
                 }
                 let challenge_type = ChallengeType::from_acme(&challenge.kind)?;
-                if authorization.wildcard && challenge_type != ChallengeType::Dns01 {
+                if is_wildcard && challenge_type != ChallengeType::Dns01 {
                     return None;
                 }
                 handler
@@ -948,7 +955,7 @@ impl<T: HttpTransport> AcmeClient<T> {
             }),
             ChallengeType::Dns01 => PresentedChallenge::Dns01(Dns01Challenge {
                 domain: base_domain,
-                wildcard: authorization.wildcard,
+                wildcard: is_wildcard,
                 token,
                 txt_value: URL_SAFE_NO_PAD
                     .encode_to_string(Sha256::digest(key_authorization.as_bytes())),
