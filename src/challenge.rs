@@ -485,18 +485,18 @@ impl ChallengeHandler for PreApproved {
         false
     }
 
-    async fn present(&self, challenge: &Challenge) -> Result<(), Error> {
-        Err(std::io::Error::new(
+    fn present(&self, challenge: &Challenge) -> impl Future<Output = Result<(), Error>> + Send {
+        std::future::ready(Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             format!(
                 "pre-approved handler cannot publish {} challenges",
                 challenge.challenge_type()
             ),
         )
-        .into())
+        .into()))
     }
 
-    async fn cleanup(&self, _challenge: &Challenge) -> Result<(), Error> {
-        Ok(())
+    fn cleanup(&self, _challenge: &Challenge) -> impl Future<Output = Result<(), Error>> + Send {
+        std::future::ready(Ok(()))
     }
 }

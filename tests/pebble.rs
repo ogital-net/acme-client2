@@ -99,24 +99,30 @@ impl Drop for Handler {
 }
 
 impl Http01Handler for Handler {
-    async fn present(&self, challenge: &Http01Challenge) -> Result<(), Error> {
+    fn present(
+        &self,
+        challenge: &Http01Challenge,
+    ) -> impl Future<Output = Result<(), Error>> + Send {
         assert_eq!(challenge.domain, DOMAIN);
         let mut state = self.state.lock().unwrap();
         assert!(state.publication.is_none());
         state.path = Some(challenge.path());
         state.publication = Some(challenge.clone());
         state.presentations += 1;
-        Ok(())
+        std::future::ready(Ok(()))
     }
 
-    async fn cleanup(&self, challenge: &Http01Challenge) -> Result<(), Error> {
+    fn cleanup(
+        &self,
+        challenge: &Http01Challenge,
+    ) -> impl Future<Output = Result<(), Error>> + Send {
         let mut state = self.state.lock().unwrap();
         if let Some(publication) = &state.publication {
             assert_eq!(publication.token, challenge.token);
         }
         state.publication = None;
         state.cleanups += 1;
-        Ok(())
+        std::future::ready(Ok(()))
     }
 }
 

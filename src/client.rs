@@ -1450,14 +1450,17 @@ mod tests {
     struct DirectoryTransport(Bytes);
 
     impl HttpTransport for DirectoryTransport {
-        async fn send(&self, request: Request<Bytes>) -> Result<Response<HttpResponseBody>, Error> {
+        fn send(
+            &self,
+            request: Request<Bytes>,
+        ) -> impl Future<Output = Result<Response<HttpResponseBody>, Error>> + Send {
             assert_eq!(request.method(), Method::GET);
             assert_eq!(request.uri(), "https://ca.example/directory");
             assert!(request.body().is_empty());
             let body = Full::new(self.0.clone())
                 .map_err(Error::from)
                 .boxed_unsync();
-            Ok(Response::new(body))
+            std::future::ready(Ok(Response::new(body)))
         }
     }
 
