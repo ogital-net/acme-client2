@@ -42,8 +42,10 @@ enum Scenario {
     InvalidAuthorization,
     InvalidSecondAuthorization,
     ReversedAuthorizations,
-    MissingAuthorization,
-    DuplicateAuthorization,
+    ReadyWithFewerAuthorizations,
+    PendingWithFewerAuthorizations,
+    UnrelatedSecondAuthorization,
+    WrongOrderIdentifier,
     UnsafeToken,
     WrongAuthorization,
     AlreadyAuthorized,
@@ -111,15 +113,31 @@ impl State {
         if self.scenario == Scenario::ReversedAuthorizations {
             indices.reverse();
         }
-        if self.scenario == Scenario::MissingAuthorization && indices.len() > 1 {
+        if matches!(
+            self.scenario,
+            Scenario::ReadyWithFewerAuthorizations | Scenario::PendingWithFewerAuthorizations
+        ) {
             indices.pop();
         }
         let authorizations: Vec<Value> = indices
             .into_iter()
             .map(|id| Value::from(format!("{authorization_base}/auth/{id}")))
             .collect();
+        let mut identifiers: Vec<Value> = self
+            .ordered_domains
+            .iter()
+            .map(|domain| json!({ "type": "dns", "value": domain.as_str() }))
+            .collect();
+        match self.scenario {
+            Scenario::WrongOrderIdentifier => {
+                identifiers[0] = json!({ "type": "dns", "value": "other.example" });
+            }
+            Scenario::ReversedAuthorizations => identifiers.reverse(),
+            _ => {}
+        }
         json!({
             "status": status,
+            "identifiers": identifiers,
             "authorizations": authorizations,
             "finalize": format!("{}/finalize/1", self.base),
             "certificate": if self.scenario == Scenario::MissingCertificate {
@@ -315,7 +333,10 @@ impl State {
                 identifier["value"].as_str().unwrap().to_owned()
             })
             .collect();
-        let initial_status = if self.scenario == Scenario::ImmediateReadyOrder {
+        let initial_status = if matches!(
+            self.scenario,
+            Scenario::ImmediateReadyOrder | Scenario::ReadyWithFewerAuthorizations
+        ) {
             self.ready = true;
             "ready"
         } else {
@@ -337,19 +358,16 @@ impl State {
     fn authorization(&self, path: &str, payload: &[u8]) -> Response<Full<Bytes>> {
         assert_eq!(payload, b"");
         let id: usize = path.strip_prefix("/auth/").unwrap().parse().unwrap();
-        let auth_index = if self.scenario == Scenario::DuplicateAuthorization && id > 1 {
-            0
-        } else {
-            id - 1
-        };
-        let ordered = self.ordered_domains[auth_index].clone();
+        let ordered = self.ordered_domains[id - 1].clone();
         let (is_wildcard, base_domain) = match ordered.strip_prefix("*.") {
             Some(base) => (true, base.to_owned()),
             None => (false, ordered),
         };
         let status = if matches!(
             self.scenario,
-            Scenario::AlreadyAuthorized | Scenario::ImmediateReadyOrder
+            Scenario::AlreadyAuthorized
+                | Scenario::ImmediateReadyOrder
+                | Scenario::ReadyWithFewerAuthorizations
         ) {
             "valid"
         } else if !self.acknowledged.contains(&id)
@@ -369,7 +387,9 @@ impl State {
         let auth_wildcard = self.auth_wildcard_override.unwrap_or(is_wildcard);
         let challenges = self.authorization_challenges(id, status == "invalid");
         let literal_wildcard = format!("*.{base_domain}");
-        let identifier_value = if self.scenario == Scenario::WrongAuthorization {
+        let identifier_value = if self.scenario == Scenario::WrongAuthorization
+            || (self.scenario == Scenario::UnrelatedSecondAuthorization && id == 2)
+        {
             "other.example"
         } else if self.literal_wildcard_identifier && is_wildcard {
             literal_wildcard.as_str()
@@ -1686,26 +1706,59 @@ async fn multi_san_order_supports_apex_and_wildcard_and_out_of_order_authorizati
 }
 
 #[tokio::test]
-async fn multi_san_order_validates_authorizations_sans_and_cleans_up_all_challenges() {
-    // Missing authorization from CA fails before presenting any challenge.
-    let ca = TestCa::start(Scenario::MissingAuthorization).await;
-    ca.state.lock().unwrap().challenge_types = vec!["dns-01"];
+async fn ready_order_issues_with_fewer_authorizations_than_identifiers() {
+    for domains in [&[DOMAIN][..], &[DOMAIN, "*.test.example"][..]] {
+        let ca = TestCa::start(Scenario::ReadyWithFewerAuthorizations).await;
+        let client = ca.client().await;
+        let account = register(&client).await.unwrap();
+        client
+            .issue_certificate(&account, domains, &acme_client2::PreApproved)
+            .await
+            .unwrap();
+        assert_eq!(ca.state.lock().unwrap().events, ["finalize"]);
+    }
+}
+
+#[tokio::test]
+async fn pending_order_issues_after_completing_only_listed_authorizations() {
+    let ca = TestCa::start(Scenario::PendingWithFewerAuthorizations).await;
     let client = ca.client().await;
     let account = register(&client).await.unwrap();
-    let error = client
+    client
         .issue_certificate(
             &account,
             [DOMAIN, "*.test.example"],
-            &ca.dns_handler(Behavior::Normal),
+            &ca.handler(Behavior::Normal),
         )
+        .await
+        .unwrap();
+    assert_eq!(
+        ca.state.lock().unwrap().events,
+        ["present", "acknowledge", "finalize", "cleanup"]
+    );
+}
+
+#[tokio::test]
+async fn mismatched_order_identifiers_fail_before_publication() {
+    let ca = TestCa::start(Scenario::WrongOrderIdentifier).await;
+    let client = ca.client().await;
+    let account = register(&client).await.unwrap();
+    let error = client
+        .issue_certificate(&account, [DOMAIN], &ca.handler(Behavior::Normal))
         .await
         .err()
         .unwrap();
-    assert!(error.to_string().contains("authorization count"), "{error}");
+    assert!(
+        error.to_string().contains("order identifiers do not match"),
+        "{error}"
+    );
     assert_eq!(ca.state.lock().unwrap().events, [] as [&str; 0]);
+}
 
-    // Duplicate authorization from CA fails and cleans up the already-presented first challenge.
-    let ca = TestCa::start(Scenario::DuplicateAuthorization).await;
+#[tokio::test]
+async fn multi_san_order_validates_authorizations_sans_and_cleans_up_all_challenges() {
+    // An unrelated authorization fails and cleans up the already-presented first challenge.
+    let ca = TestCa::start(Scenario::UnrelatedSecondAuthorization).await;
     ca.state.lock().unwrap().challenge_types = vec!["dns-01"];
     let client = ca.client().await;
     let account = register(&client).await.unwrap();
