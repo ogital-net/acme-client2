@@ -4,6 +4,7 @@
 
 mod challenge;
 mod client;
+mod json_value;
 mod sha2;
 mod transport;
 
@@ -13,6 +14,8 @@ use base64_simd::{URL_SAFE, URL_SAFE_NO_PAD};
 use certutils::{PrivateKey, SignatureAlgorithm};
 use jose4rs::jws::AlgorithmIdentifier;
 use simd_json::{BorrowedValue, OwnedValue, json, prelude::*};
+
+use crate::json_value::parse_json_value;
 
 pub use challenge::{
     Challenge, ChallengeHandler, ChallengeType, Dns01, Dns01Challenge, Dns01Handler, Http01,
@@ -453,7 +456,7 @@ impl AccountCredentials {
     /// `directory_url`, `account_url`, and `private_key_pem` fields.
     pub fn from_json(json: &str) -> Result<Self, Error> {
         let mut bytes = json.as_bytes().to_vec();
-        let value = simd_json::to_borrowed_value(&mut bytes)?;
+        let value = parse_json_value(&mut bytes)?;
         let required = |field: &str| -> Result<String, Error> {
             match value.get(field) {
                 Some(BorrowedValue::String(text)) => Ok(text.as_ref().to_owned()),

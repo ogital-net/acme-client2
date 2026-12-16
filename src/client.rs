@@ -35,7 +35,7 @@ use crate::{
     Account, AccountCredentials, AccountKey, AccountOptions, AcmeProblem,
     Challenge as PresentedChallenge, ChallengeHandler, ChallengeType, Dns01Challenge, Error,
     ExternalAccountBinding, Http01Challenge, HttpResponseBody, HttpTransport, IssuedCertificate,
-    KeyAlgorithm, sha2::Sha256,
+    KeyAlgorithm, json_value::parse_json_value, sha2::Sha256,
 };
 
 /// The built-in Hyper client with TLS backed by AWS-LC.
@@ -303,7 +303,7 @@ struct AcmeResponse {
 impl AcmeResponse {
     fn json<T: FromJson>(&self) -> Result<T, Error> {
         let mut bytes = self.body.to_vec();
-        let value = simd_json::to_borrowed_value(&mut bytes)?;
+        let value = parse_json_value(&mut bytes)?;
         T::from_json(&value)
     }
 
@@ -312,7 +312,7 @@ impl AcmeResponse {
             return Ok(self);
         }
         let mut bytes = self.body.to_vec();
-        let problem = simd_json::to_borrowed_value(&mut bytes).ok();
+        let problem = parse_json_value(&mut bytes).ok();
         Err(AcmeProblem {
             status: self.status.as_u16(),
             problem_type: problem
@@ -1068,7 +1068,7 @@ impl<T: HttpTransport> AcmeClient<T> {
                 return Ok(response);
             }
             let mut body_bytes = response.body.to_vec();
-            let is_bad_nonce = simd_json::to_borrowed_value(&mut body_bytes).is_ok_and(|problem| {
+            let is_bad_nonce = parse_json_value(&mut body_bytes).is_ok_and(|problem| {
                 problem.get("type").and_then(ValueAsScalar::as_str)
                     == Some("urn:ietf:params:acme:error:badNonce")
             });
@@ -1444,6 +1444,24 @@ mod tests {
     fn parse_json(bytes: &[u8]) -> Value {
         let mut buf = bytes.to_vec();
         simd_json::to_owned_value(&mut buf).unwrap()
+    }
+
+    #[test]
+    fn directory_json_keeps_last_duplicate_key() {
+        let response = AcmeResponse {
+            status: StatusCode::OK,
+            headers: HeaderMap::new(),
+            body: Bytes::from_static(
+                br#"{
+                    "newNonce": null,
+                    "newNonce": "https://ca.example/nonce",
+                    "newAccount": "https://ca.example/account",
+                    "newOrder": "https://ca.example/order"
+                }"#,
+            ),
+        };
+
+        assert!(response.json::<Directory>().is_ok());
     }
 
     #[derive(Clone)]
